@@ -18,6 +18,7 @@ GUI thread (SpectroManager does).
 
 from __future__ import annotations
 
+import re
 import time
 
 from ...config import CONFIG
@@ -165,19 +166,60 @@ class MockSpectrograph(SpectrographBackendBase):
         self._center_nm = value_nm
 
 
+#: ?GRATINGS marks the current turret position with this control character
+#: (ASCII SUB, 0x1A) -- or ">" on some Acton firmware -- in front of its index.
+_CURRENT_GRATING_MARKS = ("\x1a", ">")
+
+_BLAZE = re.compile(r"BLZ\s*=\s*(\S+)", re.IGNORECASE)
+
+
+def parse_gratings(answer: str) -> list[dict]:
+    """Installed gratings from a ?GRATINGS answer.
+
+    As read from the bench's IsoPlane 320 (December 2026)::
+
+        \\x1a1 1800 g/mm BLZ=  500NM
+         2 1200 g/mm BLZ=  750NM
+         3  600 g/mm BLZ=  1.0UM
+         4  Not Installed
+
+    Empty turret positions, and anything else unparseable, are skipped
+    rather than guessed at.
+    """
+    gratings = []
+    for line in answer.splitlines():
+        for mark in _CURRENT_GRATING_MARKS:
+            line = line.replace(mark, " ")
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            index = int(parts[0].strip(":"))
+            grooves = float(parts[1])
+        except ValueError:
+            continue
+        match = _BLAZE.search(line)
+        if match:
+            blaze = match.group(1)
+        else:
+            blaze = " ".join(p for p in parts[2:] if p.lower() != "g/mm") or None
+        gratings.append({"index": index, "grooves_per_mm": grooves, "blaze": blaze})
+    return gratings
+
+
 class IsoPlane320Spectrograph(SpectrographBackendBase):
     """Princeton Instruments IsoPlane 320, over the Acton ASCII serial protocol.
 
-    UNVERIFIED AGAINST HARDWARE, AND PENDING THE MANUFACTURER'S SDK. The
-    structure, units, timeouts and error handling are real, but every command
-    string in _CMD below was written from the documented Acton/SpectraPro
-    protocol and has never been sent to this unit. The IsoPlane's own SDK will
-    replace or confirm it; whichever way it goes, only this class changes --
-    nothing above it knows how a move is sent.
+    PARTLY VERIFIED AGAINST HARDWARE (December 2026, USB virtual COM port of
+    the bench's unit): the queries ?NM, ?GRATING and ?GRATINGS answer as
+    parsed here. The moves (GOTO, GRATING) are still written from the
+    documented Acton/SpectraPro protocol and have not been sent yet. Whatever
+    the bench shows, only this class changes -- nothing above it knows how a
+    move is sent.
 
-    The protocol is line based: a command is echoed back, then the unit answers
-    and terminates with "ok". Moves are slow (a grating turret takes seconds),
-    so the read timeout is deliberately generous.
+    The protocol is line based: the unit answers (this one does not echo the
+    command) and terminates with "ok". Moves are slow (a grating turret takes
+    seconds), so the read timeout is deliberately generous.
     """
 
     _CMD = {
@@ -286,18 +328,7 @@ class IsoPlane320Spectrograph(SpectrographBackendBase):
             logger.warning(f"[IsoPlane] could not list the gratings: {e}")
             return gratings
 
-        for line in answer.splitlines():
-            parts = line.replace(">", " ").split()
-            if len(parts) < 2:
-                continue
-            try:
-                index = int(parts[0].strip(":"))
-                grooves = float(parts[1])
-            except ValueError:
-                continue
-            rest = " ".join(parts[2:]).strip() or None
-            gratings.append({"index": index, "grooves_per_mm": grooves, "blaze": rest})
-
+        gratings = parse_gratings(answer)
         self._gratings_cache = list(gratings)
         return gratings
 

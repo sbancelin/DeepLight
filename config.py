@@ -184,11 +184,13 @@ port = ""
 # the Spectro tab instead.
 [raman]
 # "mock" runs the whole Raman path in software; "isoplane320" drives the real
-# spectrograph (pending the manufacturer's SDK: see Spectrograph_Manager).
+# spectrograph over its USB serial port (see Spectrograph_Manager).
 spectrograph = "mock"
-spectrograph_port = "COM13"
+# The IsoPlane's port: "USB Serial Port (COMx)" by Princeton Instruments in the
+# Windows Device Manager (COM7 on the bench).
+spectrograph_port = "COM7"
 spectrograph_baudrate = 9600
-spectrograph_timeout_s = 20.0      # a grating turret takes seconds to move
+spectrograph_timeout_s = 60.0      # a grating change can take ~20-30 s
 
 # Detector: "mock" synthesises spectra, "picam" drives the LANSIS through
 # PICam -- the library already used for the Kuro.
@@ -206,7 +208,7 @@ root = 'C:\Data'
 # People who save on this microscope: each one gets <root>/<user>/... and is
 # offered in the "User" menu of the save panels. "None" is selected at
 # start-up and blocks any save until a user is picked.
-users = ["Stef", "Théo", "Florestan", "Chloé", "Invité"]
+users = ["Stef", "Théo", "Florestan", "Chloé", "Guest"]
 """
 
 
@@ -372,7 +374,7 @@ def log_folder() -> Path:
     return data_root() / "logs"
 
 
-GUEST_USER = "Invité"
+GUEST_USER = "Guest"
 # Selected at start-up in the save panels, and never a valid choice: whoever
 # acquires has to pick their name first, so nothing lands in someone else's
 # folder by accident.

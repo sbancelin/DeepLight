@@ -410,6 +410,7 @@ class MainWindow(QMainWindow):
         sw.sigRamanCenterRequested.connect(lambda nm: sm.move_raman_spectrograph(center_nm=nm))
         sm.sigRamanSpectrographChanged.connect(self._on_raman_spectrograph_changed)
         sm.sigRamanSpectrographBusy.connect(sw.set_raman_spectrograph_busy)
+        sm.sigRamanTemperature.connect(sw.set_raman_temperature)
 
         # Settings du tab spectro : bande de lignes et calibration vont à la
         # chaîne Raman ; un fichier de calibration est vérifié par elle, seule

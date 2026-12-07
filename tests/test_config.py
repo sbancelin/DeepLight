@@ -113,7 +113,7 @@ def test_without_a_user_the_first_configured_one_is_used():
 
 
 def test_the_default_users_and_the_guest_folder(monkeypatch):
-    assert cfg.data_users() == ["Stef", "Théo", "Florestan", "Chloé", "Invité"]
+    assert cfg.data_users() == ["Stef", "Théo", "Florestan", "Chloé", "Guest"]
 
     # A config listing other people still offers the guest folder, and
     # blank or repeated entries are dropped.
