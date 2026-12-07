@@ -86,9 +86,50 @@ def test_the_save_folder_is_dated_and_locale_independent():
     library, so a machine in another locale writes to the same folder."""
     import datetime
 
-    folder = cfg.default_dated_folder(datetime.date(2026, 9, 10))
+    folder = cfg.default_dated_folder("Stef", datetime.date(2026, 9, 10))
 
-    assert folder.endswith(("2026\\September\\10", "2026/September/10"))
+    assert folder.endswith(("Stef\\2026\\September\\10", "Stef/2026/September/10"))
+
+
+def test_each_user_saves_in_their_own_folder():
+    """<root>/<user>/YYYY/Month/DD: several people share the microscope."""
+    import datetime
+    from pathlib import Path
+
+    day = datetime.date(2026, 12, 7)
+    folder = Path(cfg.default_dated_folder("Chloé", when=day))
+
+    assert folder.relative_to(cfg.data_root()).parts == ("Chloé", "2026", "December", "07")
+
+
+def test_without_a_user_the_first_configured_one_is_used():
+    """Nothing may land straight in <root>/YYYY any more."""
+    import datetime
+    from pathlib import Path
+
+    folder = Path(cfg.default_dated_folder(when=datetime.date(2026, 12, 7)))
+
+    assert folder.relative_to(cfg.data_root()).parts[0] == cfg.data_users()[0]
+
+
+def test_the_default_users_and_the_guest_folder(monkeypatch):
+    assert cfg.data_users() == ["Stef", "Théo", "Florestan", "Chloé", "Invité"]
+
+    # A config listing other people still offers the guest folder, and
+    # blank or repeated entries are dropped.
+    monkeypatch.setattr(
+        cfg, "CONFIG", cfg.Section({"data": {"root": "", "users": ["Ana", " ", "Ana"]}})
+    )
+    assert cfg.data_users() == ["Ana", cfg.GUEST_USER]
+
+
+def test_none_is_never_a_user(monkeypatch):
+    """"None" is the start-up placeholder that blocks saving; listing it in
+    the config must not turn it into a real folder."""
+    monkeypatch.setattr(
+        cfg, "CONFIG", cfg.Section({"data": {"root": "", "users": [cfg.NO_USER, "Ana"]}})
+    )
+    assert cfg.NO_USER not in cfg.data_users()
 
 
 def test_logs_and_presets_live_under_the_data_root():

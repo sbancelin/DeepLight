@@ -200,9 +200,13 @@ camera_serial = ""
 
 # --- Where acquisitions are written ---------------------------------------
 [data]
-# Root of the data tree. Dated sub-folders (year/month/day) are created below
-# it. Leave empty to use <your home folder>/DeepLight_data instead.
+# Root of the data tree. Per-user, dated sub-folders (user/year/month/day) are
+# created below it. Leave empty to use <your home folder>/DeepLight_data instead.
 root = 'C:\Data'
+# People who save on this microscope: each one gets <root>/<user>/... and is
+# offered in the "User" menu of the save panels. "None" is selected at
+# start-up and blocks any save until a user is picked.
+users = ["Stef", "Théo", "Florestan", "Chloé", "Invité"]
 """
 
 
@@ -368,9 +372,39 @@ def log_folder() -> Path:
     return data_root() / "logs"
 
 
-def dated_data_folder(year: str, month: str = "", day: str = "") -> str:
-    """``<data root>/<year>[/<month>[/<day>]]`` as a string."""
-    path = data_root() / year
+GUEST_USER = "Invité"
+# Selected at start-up in the save panels, and never a valid choice: whoever
+# acquires has to pick their name first, so nothing lands in someone else's
+# folder by accident.
+NO_USER = "None"
+
+
+def data_users() -> list[str]:
+    """Users offered in the save panels, from ``[data] users``.
+
+    Blank and duplicate entries are dropped; the guest folder is always
+    offered, so someone not (yet) in the list still has somewhere to save.
+    """
+    raw = CONFIG.data.get("users", None)
+    if not isinstance(raw, (list, tuple)):
+        raw = DEFAULTS["data"]["users"]
+    users: list[str] = []
+    for name in raw:
+        name = str(name).strip()
+        if name and name != NO_USER and name not in users:
+            users.append(name)
+    if GUEST_USER not in users:
+        users.append(GUEST_USER)
+    return users
+
+
+def dated_data_folder(year: str, month: str = "", day: str = "", user: str = "") -> str:
+    """``<data root>[/<user>]/<year>[/<month>[/<day>]]`` as a string."""
+    path = data_root()
+    user = str(user or "").strip()
+    if user:
+        path = path / user
+    path = path / year
     if month:
         path = path / month
     if day:
@@ -387,13 +421,15 @@ _MONTH_NAMES = (
 )
 
 
-def default_dated_folder(when: "datetime.date | None" = None) -> str:
-    """Default save folder: ``<data root>/YYYY/Month/DD``.
+def default_dated_folder(user: str = "", when: "datetime.date | None" = None) -> str:
+    """Default save folder: ``<data root>/<user>/YYYY/Month/DD``.
 
     The single source of the default save location, so the Save panel and the
-    Spectro panel cannot drift apart again.
+    Spectro panel cannot drift apart again. Without a user, the first one of
+    :func:`data_users` is taken, so nothing lands back at the root.
     """
+    user = str(user or "").strip() or data_users()[0]
     day = when or datetime.date.today()
     return dated_data_folder(
-        f"{day.year:04d}", _MONTH_NAMES[day.month - 1], f"{day.day:02d}"
+        f"{day.year:04d}", _MONTH_NAMES[day.month - 1], f"{day.day:02d}", user=user
     )

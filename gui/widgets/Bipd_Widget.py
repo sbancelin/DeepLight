@@ -359,7 +359,7 @@ class BipdWidget(QWidget):
                        "Wait after each voltage change before acquiring.\n"
                        "The liquid crystal needs 200 ms at least.")
         max_steps = ispin(s["max_steps"], 1, 1000, "Most steps taken in the downhill direction.")
-        threshold = dspin(s["threshold"], 1.01, 100.0, 2,
+        threshold = dspin(s["threshold"], 1.0001, 100.0, 4,
                           "During a map, re-optimise when the border level exceeds this\n"
                           "multiple of the level at the first point.")
         check_every = dspin(s["check_every"], 1.0, 100000.0, 0)

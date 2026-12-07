@@ -2,11 +2,32 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, Q
                                QLineEdit, QComboBox, QFileDialog, QPlainTextEdit, QMessageBox, QSizePolicy)
 from PySide6.QtCore import Qt, Signal
 
-from ...config import default_dated_folder
+from ...config import NO_USER, data_root, data_users, default_dated_folder
 from ..resources import icon_path
 from PySide6.QtGui import QIcon
 
 import os
+
+
+NO_USER_PLACEHOLDER = "Select a user first"
+
+
+def require_user(parent, user: str) -> bool:
+    """True if a user is selected; otherwise warn and return False.
+
+    Shared by every save / acquisition entry point: on a microscope used by
+    several people, saving under "None" is how data end up lost.
+    """
+    if str(user or "").strip():
+        return True
+    QMessageBox.warning(
+        parent,
+        "No user selected",
+        "Please select your name in the \"User\" menu of the save panel "
+        "before saving or acquiring.\n\n"
+        f"Data are written to {data_root()}\\<user>\\YYYY\\Month\\DD.",
+    )
+    return False
 
 
 LINE_EDIT_STYLE = """
@@ -53,6 +74,7 @@ class SaveWidget(QWidget):
     """Widget handling how files are saved."""
 
     sigSaveClicked = Signal(str, str, str, str)  # Signal émis lors de la sauvegarde (dossier, nom, format, comment)
+    sigUserChanged = Signal(str)  # utilisateur sélectionné
 
     def __init__(self, parent=None):
 
@@ -84,17 +106,39 @@ class SaveWidget(QWidget):
         grid_layout.setColumnStretch(2, 1)
         grid_layout.setColumnStretch(3, 0)
 
+        # --- Ligne 0 : User ---
+        user_label = QLabel("User")
+        user_label.setStyleSheet(HEADER_LABEL_STYLE)
+        grid_layout.addWidget(user_label, 0, 0)
+
+        # Choix de l'utilisateur : le dossier par défaut devient
+        # <racine>/<utilisateur>/AAAA/Mois/JJ (liste dans config.py, [data] users)
+        # "None" sélectionné au démarrage : il faut choisir son nom avant de
+        # pouvoir sauvegarder ou acquérir.
+        self.user_combo = QComboBox()
+        self.user_combo.addItems([NO_USER] + data_users())
+        self.user_combo.setCurrentIndex(0)
+        self.user_combo.setStyleSheet(COMBO_STYLE)
+        self.user_combo.setMinimumWidth(0)
+        self.user_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.user_combo.setToolTip("Who is saving: selects <data root>/<user>/YYYY/Month/DD as folder.\n"
+                                   "Required before any save or acquisition.")
+        self.user_combo.currentTextChanged.connect(self._on_user_changed)
+        grid_layout.addWidget(self.user_combo, 0, 1, 1, 2)
+
         # --- Ligne 1 : Folder ---
         folder_label = QLabel("Folder")
         folder_label.setStyleSheet(HEADER_LABEL_STYLE)
-        grid_layout.addWidget(folder_label, 0, 0)
+        grid_layout.addWidget(folder_label, 1, 0)
 
         # Champ pour l'adresse du dossier (racine configurable, voir config.py)
-        self.folder_line_edit = QLineEdit(default_dated_folder())
+        # Vide tant qu'aucun utilisateur n'est choisi.
+        self.folder_line_edit = QLineEdit()
+        self.folder_line_edit.setPlaceholderText(NO_USER_PLACEHOLDER)
         self.folder_line_edit.setStyleSheet(LINE_EDIT_STYLE)
         self.folder_line_edit.setMinimumWidth(0)
         self.folder_line_edit.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        grid_layout.addWidget(self.folder_line_edit, 0, 1)
+        grid_layout.addWidget(self.folder_line_edit, 1, 1)
 
         # Bouton pour choisir le dossier (avec icône)
         self.folder_button = QPushButton()
@@ -103,12 +147,12 @@ class SaveWidget(QWidget):
         self.folder_button.clicked.connect(self.choose_folder)
         self.folder_button.setFixedWidth(28)
         self.folder_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        grid_layout.addWidget(self.folder_button, 0, 2)
+        grid_layout.addWidget(self.folder_button, 1, 2)
 
         # --- Ligne 2 : Name ---
         name_label = QLabel("File Name")
         name_label.setStyleSheet(HEADER_LABEL_STYLE)
-        grid_layout.addWidget(name_label, 1, 0)
+        grid_layout.addWidget(name_label, 2, 0)
 
         # Champ pour le nom du fichier
         self.filename_line_edit = QLineEdit()
@@ -116,14 +160,14 @@ class SaveWidget(QWidget):
         self.filename_line_edit.setStyleSheet(LINE_EDIT_STYLE)
         self.filename_line_edit.setMinimumWidth(0)
         self.filename_line_edit.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        grid_layout.addWidget(self.filename_line_edit, 1, 1, 1, 2)  # Sur 2 colonnes
+        grid_layout.addWidget(self.filename_line_edit, 2, 1, 1, 2)  # Sur 2 colonnes
 
         self.comment_text_edit = QPlainTextEdit()
         self.comment_text_edit.setPlaceholderText("Comments to be added to the file metadata")
         self.comment_text_edit.setStyleSheet(LINE_EDIT_STYLE)
         self.comment_text_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.comment_text_edit.setMinimumHeight(0)
-        grid_layout.addWidget(self.comment_text_edit, 2, 0, 2, 3)
+        grid_layout.addWidget(self.comment_text_edit, 3, 0, 2, 3)
 
         content_layout.addLayout(grid_layout)
 
@@ -220,6 +264,30 @@ class SaveWidget(QWidget):
         self.main_layout.addWidget(content_widget)
         self.main_layout.addStretch()
 
+    # --- Utilisateur ---------------------------------------------------
+    def current_user(self) -> str:
+        """Selected user, or "" while "None" is selected."""
+        user = self.user_combo.currentText().strip()
+        return "" if user == NO_USER else user
+
+    def set_user(self, user: str):
+        """Select `user` ("" selects "None"; no-op if unknown or already selected)."""
+        index = self.user_combo.findText(str(user or NO_USER))
+        if index >= 0 and index != self.user_combo.currentIndex():
+            self.user_combo.setCurrentIndex(index)
+
+    def require_user(self) -> bool:
+        """True if a user is selected, otherwise warn (popup) and return False."""
+        return require_user(self, self.current_user())
+
+    def _on_user_changed(self, _text: str):
+        # Changer d'utilisateur ramène toujours au dossier daté de ce dernier,
+        # même si un dossier personnalisé avait été choisi : c'est le
+        # comportement le moins surprenant sur un microscope partagé.
+        user = self.current_user()
+        self.folder_line_edit.setText(default_dated_folder(user) if user else "")
+        self.sigUserChanged.emit(user)
+
     def choose_folder(self):
         """Open a dialog for choosing a folder."""
         folder = QFileDialog.getExistingDirectory(
@@ -237,6 +305,9 @@ class SaveWidget(QWidget):
         filename = self.filename_line_edit.text().strip()
         file_format = self.format_combo.currentText()
         comment = self.comment_text_edit.toPlainText().strip()
+
+        if not self.require_user():
+            return
 
         # Vérifications basiques
         if not os.path.exists(folder):
