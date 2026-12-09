@@ -2,32 +2,12 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, Q
                                QLineEdit, QComboBox, QFileDialog, QPlainTextEdit, QMessageBox, QSizePolicy)
 from PySide6.QtCore import Qt, Signal
 
-from ...config import NO_USER, data_root, data_users, default_dated_folder
+from ...config import default_dated_folder
 from ..resources import icon_path
+from .User_Combo import NO_USER_PLACEHOLDER, UserComboBox, require_user
 from PySide6.QtGui import QIcon
 
 import os
-
-
-NO_USER_PLACEHOLDER = "Select a user first"
-
-
-def require_user(parent, user: str) -> bool:
-    """True if a user is selected; otherwise warn and return False.
-
-    Shared by every save / acquisition entry point: on a microscope used by
-    several people, saving under "None" is how data end up lost.
-    """
-    if str(user or "").strip():
-        return True
-    QMessageBox.warning(
-        parent,
-        "No user selected",
-        "Please select your name in the \"User\" menu of the save panel "
-        "before saving or acquiring.\n\n"
-        f"Data are written to {data_root()}\\<user>\\YYYY\\Month\\DD.",
-    )
-    return False
 
 
 LINE_EDIT_STYLE = """
@@ -114,16 +94,13 @@ class SaveWidget(QWidget):
         # Choix de l'utilisateur : le dossier par défaut devient
         # <racine>/<utilisateur>/AAAA/Mois/JJ (liste dans config.py, [data] users)
         # "None" sélectionné au démarrage : il faut choisir son nom avant de
-        # pouvoir sauvegarder ou acquérir.
-        self.user_combo = QComboBox()
-        self.user_combo.addItems([NO_USER] + data_users())
-        self.user_combo.setCurrentIndex(0)
+        # pouvoir sauvegarder ou acquérir. La liste = les dossiers de la
+        # racine des données ; "New user..." en crée un.
+        self.user_combo = UserComboBox()
         self.user_combo.setStyleSheet(COMBO_STYLE)
         self.user_combo.setMinimumWidth(0)
         self.user_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.user_combo.setToolTip("Who is saving: selects <data root>/<user>/YYYY/Month/DD as folder.\n"
-                                   "Required before any save or acquisition.")
-        self.user_combo.currentTextChanged.connect(self._on_user_changed)
+        self.user_combo.sigUserChanged.connect(self._on_user_changed)
         grid_layout.addWidget(self.user_combo, 0, 1, 1, 2)
 
         # --- Ligne 1 : Folder ---
@@ -267,24 +244,20 @@ class SaveWidget(QWidget):
     # --- Utilisateur ---------------------------------------------------
     def current_user(self) -> str:
         """Selected user, or "" while "None" is selected."""
-        user = self.user_combo.currentText().strip()
-        return "" if user == NO_USER else user
+        return self.user_combo.current_user()
 
     def set_user(self, user: str):
         """Select `user` ("" selects "None"; no-op if unknown or already selected)."""
-        index = self.user_combo.findText(str(user or NO_USER))
-        if index >= 0 and index != self.user_combo.currentIndex():
-            self.user_combo.setCurrentIndex(index)
+        self.user_combo.set_user(user)
 
     def require_user(self) -> bool:
         """True if a user is selected, otherwise warn (popup) and return False."""
         return require_user(self, self.current_user())
 
-    def _on_user_changed(self, _text: str):
+    def _on_user_changed(self, user: str):
         # Changer d'utilisateur ramène toujours au dossier daté de ce dernier,
         # même si un dossier personnalisé avait été choisi : c'est le
         # comportement le moins surprenant sur un microscope partagé.
-        user = self.current_user()
         self.folder_line_edit.setText(default_dated_folder(user) if user else "")
         self.sigUserChanged.emit(user)
 

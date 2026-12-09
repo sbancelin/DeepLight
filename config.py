@@ -41,6 +41,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict
@@ -204,11 +205,10 @@ camera_serial = ""
 [data]
 # Root of the data tree. Per-user, dated sub-folders (user/year/month/day) are
 # created below it. Leave empty to use <your home folder>/DeepLight_data instead.
+# The users offered in the save panels ARE the folders found here (except
+# logs, presets and year folders such as 2026): "New user..." in the menu
+# creates one, and deleting a folder removes that user.
 root = 'C:\Data'
-# People who save on this microscope: each one gets <root>/<user>/... and is
-# offered in the "User" menu of the save panels. "None" is selected at
-# start-up and blocks any save until a user is picked.
-users = ["Stef", "Théo", "Florestan", "Chloé", "Guest"]
 """
 
 
@@ -379,25 +379,84 @@ GUEST_USER = "Guest"
 # acquires has to pick their name first, so nothing lands in someone else's
 # folder by accident.
 NO_USER = "None"
+# Menu entry that creates a user; never a folder name either.
+NEW_USER_ENTRY = "New user..."
+
+# Folders of the data root that are not people: DeepLight's own, and the
+# year folders of the layout used before per-user folders (2026/...), left
+# where they are.
+_NON_USER_FOLDERS = {"logs", "presets"}
+_YEAR_FOLDER = re.compile(r"^\d{4}$")
+# Names Windows refuses for a folder.
+_FORBIDDEN_CHARACTERS = set('<>:"/\\|?*')
+_WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul"} | {f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)}
+_MAX_USER_NAME = 64
+
+
+def _is_user_folder_name(name: str) -> bool:
+    lowered = name.casefold()
+    return not (
+        lowered in _NON_USER_FOLDERS
+        or _YEAR_FOLDER.match(name)
+        or name.startswith((".", "_", "$"))
+        or name in (NO_USER, NEW_USER_ENTRY)
+    )
 
 
 def data_users() -> list[str]:
-    """Users offered in the save panels, from ``[data] users``.
+    """Users offered in the save panels: the folders of the data root.
 
-    Blank and duplicate entries are dropped; the guest folder is always
-    offered, so someone not (yet) in the list still has somewhere to save.
+    Sorted alphabetically, the guest last. Year folders, logs, presets and
+    hidden folders are not users. The guest is always offered -- its folder
+    is created at its first save -- so someone new always has somewhere to
+    save without creating a user.
     """
-    raw = CONFIG.data.get("users", None)
-    if not isinstance(raw, (list, tuple)):
-        raw = DEFAULTS["data"]["users"]
-    users: list[str] = []
-    for name in raw:
-        name = str(name).strip()
-        if name and name != NO_USER and name not in users:
-            users.append(name)
-    if GUEST_USER not in users:
-        users.append(GUEST_USER)
-    return users
+    try:
+        names = [p.name for p in data_root().iterdir()
+                 if p.is_dir() and _is_user_folder_name(p.name)]
+    except OSError:
+        names = []                       # no data root yet: only the guest
+    users = sorted((n for n in names if n.casefold() != GUEST_USER.casefold()), key=str.casefold)
+    return users + [GUEST_USER]
+
+
+def validate_user_name(name: str) -> str:
+    """The name as it will be used for the folder, or ValueError saying why not."""
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("The name is empty.")
+    if len(name) > _MAX_USER_NAME:
+        raise ValueError(f"The name is longer than {_MAX_USER_NAME} characters.")
+    bad = sorted({c for c in name if c in _FORBIDDEN_CHARACTERS or ord(c) < 32})
+    if bad:
+        shown = " ".join(repr(c) for c in bad)
+        raise ValueError(f"A folder name cannot contain {shown}.")
+    if name.endswith("."):
+        raise ValueError("A folder name cannot end with a dot.")
+    if name.split(".")[0].casefold() in _WINDOWS_DEVICE_NAMES:
+        raise ValueError(f"\"{name}\" is a name reserved by Windows.")
+    if not _is_user_folder_name(name):
+        raise ValueError(
+            f"\"{name}\" is reserved: logs, presets, year folders (2026...), "
+            f"\"{NO_USER}\" and names starting with '.', '_' or '$' are not users."
+        )
+    return name
+
+
+def create_user(name: str) -> str:
+    """Create ``<data root>/<name>`` and return the user name to select.
+
+    A user that already exists -- whatever the case of the letters, as
+    Windows sees it -- is returned as it is, nothing created.
+    """
+    name = validate_user_name(name)
+    for existing in data_users():
+        if existing.casefold() == name.casefold():
+            if existing == GUEST_USER:
+                (data_root() / existing).mkdir(parents=True, exist_ok=True)
+            return existing
+    (data_root() / name).mkdir(parents=True, exist_ok=True)
+    return name
 
 
 def dated_data_folder(year: str, month: str = "", day: str = "", user: str = "") -> str:
@@ -427,10 +486,10 @@ def default_dated_folder(user: str = "", when: "datetime.date | None" = None) ->
     """Default save folder: ``<data root>/<user>/YYYY/Month/DD``.
 
     The single source of the default save location, so the Save panel and the
-    Spectro panel cannot drift apart again. Without a user, the first one of
-    :func:`data_users` is taken, so nothing lands back at the root.
+    Spectro panel cannot drift apart again. Without a user, the guest's
+    folder, so nothing lands back at the root.
     """
-    user = str(user or "").strip() or data_users()[0]
+    user = str(user or "").strip() or GUEST_USER
     day = when or datetime.date.today()
     return dated_data_folder(
         f"{day.year:04d}", _MONTH_NAMES[day.month - 1], f"{day.day:02d}", user=user

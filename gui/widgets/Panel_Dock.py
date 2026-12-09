@@ -48,8 +48,16 @@ class PanelDock(QDockWidget):
             panel.toggled.connect(self._refresh_scroll_area)
 
     def set_bottom_widget(self, widget):
-        """Add a fixed widget below the scrollable area (not scrollable)."""
-        self._root_layout.addWidget(widget)
+        """Add a fixed widget below the scrollable area (not scrollable).
+
+        It stays at the bottom of the dock whatever the panels above do: the
+        scrollable area takes all the remaining height, and the widget only
+        what it asks for (its header alone once collapsed).
+        """
+        self._root_layout.setStretchFactor(self.scroll, 1)
+        self._root_layout.addWidget(widget, 0)
+        if hasattr(widget, "toggled"):
+            widget.toggled.connect(self._refresh_scroll_area)
 
     def _refresh_scroll_area(self):
         self.container.adjustSize()

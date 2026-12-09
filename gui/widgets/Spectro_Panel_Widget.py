@@ -5,8 +5,8 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Signal, Qt
 
-from ...config import NO_USER, data_users, default_dated_folder
-from .Save_Widget import NO_USER_PLACEHOLDER, require_user
+from ...config import default_dated_folder
+from .User_Combo import NO_USER_PLACEHOLDER, UserComboBox, require_user
 from ..resources import icon_path
 from .Log_Widget import logger
 from PySide6.QtGui import QIcon, QDoubleValidator, QIntValidator
@@ -391,16 +391,12 @@ class SpectroPanelWidget(QWidget):
         user_label.setStyleSheet("color: white; font-weight: bold;")
         save_layout.addWidget(user_label, 0, 0)
         # "None" au démarrage : choix obligatoire avant d'acquérir.
-        self.user_combo = QComboBox()
-        self.user_combo.addItems([NO_USER] + data_users())
-        self.user_combo.setCurrentIndex(0)
+        self.user_combo = UserComboBox()
         self.user_combo.setStyleSheet(COMBO_STYLE)
         self.user_combo.setMinimumWidth(0)
         self.user_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.user_combo.setMinimumContentsLength(1)
-        self.user_combo.setToolTip("Who is saving: selects <data root>/<user>/YYYY/Month/DD as folder.\n"
-                                   "Required before any acquisition.")
-        self.user_combo.currentTextChanged.connect(self._on_user_changed)
+        self.user_combo.sigUserChanged.connect(self._on_user_changed)
         save_layout.addWidget(self.user_combo, 0, 1, 1, 2)
 
         folder_label = QLabel("Folder")
@@ -939,23 +935,19 @@ class SpectroPanelWidget(QWidget):
     # ==========================================================
     def current_user(self) -> str:
         """Selected user, or "" while "None" is selected."""
-        user = self.user_combo.currentText().strip()
-        return "" if user == NO_USER else user
+        return self.user_combo.current_user()
 
     def set_user(self, user: str):
         """Select `user` ("" selects "None"; no-op if unknown or already selected)."""
-        index = self.user_combo.findText(str(user or NO_USER))
-        if index >= 0 and index != self.user_combo.currentIndex():
-            self.user_combo.setCurrentIndex(index)
+        self.user_combo.set_user(user)
 
     def require_user(self) -> bool:
         """True if a user is selected, otherwise warn (popup) and return False."""
         return require_user(self, self.current_user())
 
-    def _on_user_changed(self, _text: str):
+    def _on_user_changed(self, user: str):
         # Même règle que le panneau Save : changer d'utilisateur ramène au
         # dossier daté de cet utilisateur (vide pour "None").
-        user = self.current_user()
         self.folder_line_edit.setText(default_dated_folder(user) if user else "")
         self.sigUserChanged.emit(user)
 
