@@ -257,6 +257,10 @@ class MainWindow(QMainWindow):
         self.acquisition_manager.stepper_move_requested.connect(self.positioner_manager.move_from_scan)
         
         self.ui.save_widget.sigSaveClicked.connect(self.on_save_clicked)
+        # Un seul utilisateur à la fois au microscope : le choisir dans un
+        # panneau de sauvegarde le sélectionne aussi dans l'autre.
+        self.ui.save_widget.sigUserChanged.connect(self.ui.spectro_panel_widget.set_user)
+        self.ui.spectro_panel_widget.sigUserChanged.connect(self.ui.save_widget.set_user)
         self.ui.scan_widget.sigPresetSave.connect(self.save_acquisition_preset)
         self.ui.scan_widget.sigPresetLoad.connect(self.load_acquisition_preset)
         self.acquisition_manager.acquisition_frame.connect(self.on_rec_frame)
@@ -422,6 +426,7 @@ class MainWindow(QMainWindow):
         sw.sigRamanCenterRequested.connect(lambda nm: sm.move_raman_spectrograph(center_nm=nm))
         sm.sigRamanSpectrographChanged.connect(self._on_raman_spectrograph_changed)
         sm.sigRamanSpectrographBusy.connect(sw.set_raman_spectrograph_busy)
+        sm.sigRamanTemperature.connect(sw.set_raman_temperature)
 
         # Settings du tab spectro : bande de lignes et calibration vont à la
         # chaîne Raman ; un fichier de calibration est vérifié par elle, seule
@@ -710,6 +715,9 @@ class MainWindow(QMainWindow):
         sw = self.ui.spectro_widget
 
         if self._brillouin_dark_running:
+            return
+
+        if not self.ui.save_widget.require_user():
             return
 
         params = sw.get_brillouin_parameters() if hasattr(sw, "get_brillouin_parameters") else {}
@@ -1808,6 +1816,9 @@ class MainWindow(QMainWindow):
             self.ui.stitch_widget.set_status("No mosaic to save.")
             return
 
+        if not self.ui.save_widget.require_user():
+            return
+
         try:
             folder = self.ui.save_widget.folder_line_edit.text().strip()
             filename = self.ui.save_widget.filename_line_edit.text().strip()
@@ -2613,6 +2624,9 @@ class MainWindow(QMainWindow):
         if not targets:
             return
 
+        if not self.ui.save_widget.require_user():
+            return
+
         folder = self.ui.save_widget.folder_line_edit.text().strip()
         if not folder:
             self.statusBar().showMessage("Set a save folder first.", 4000)
@@ -3322,7 +3336,15 @@ class MainWindow(QMainWindow):
                 continue
 
     @Slot()
-    def RecButtonClicked(self):      
+    def RecButtonClicked(self):
+        # Pas d'acquisition sans utilisateur : rien ne doit partir dans "None".
+        if not self.ui.save_widget.require_user():
+            # Le bouton REC est checkable : le relâcher, rien n'a démarré.
+            self.ui.pushButton_acquisitionStart.blockSignals(True)
+            self.ui.pushButton_acquisitionStart.setChecked(False)
+            self.ui.pushButton_acquisitionStart.blockSignals(False)
+            return
+
         scan_parameters = self.ui.scan_widget.get_scan_parameters()
         scan_parameters = self._attach_detector_specs(scan_parameters)
         channels = list(scan_parameters.get("active_channels", [])) or ["default"]

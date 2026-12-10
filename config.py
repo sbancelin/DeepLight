@@ -41,6 +41,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict
@@ -184,11 +185,13 @@ port = ""
 # the Spectro tab instead.
 [raman]
 # "mock" runs the whole Raman path in software; "isoplane320" drives the real
-# spectrograph (pending the manufacturer's SDK: see Spectrograph_Manager).
+# spectrograph over its USB serial port (see Spectrograph_Manager).
 spectrograph = "mock"
-spectrograph_port = "COM13"
+# The IsoPlane's port: "USB Serial Port (COMx)" by Princeton Instruments in the
+# Windows Device Manager (COM7 on the bench).
+spectrograph_port = "COM7"
 spectrograph_baudrate = 9600
-spectrograph_timeout_s = 20.0      # a grating turret takes seconds to move
+spectrograph_timeout_s = 60.0      # a grating change can take ~20-30 s
 
 # Detector: "mock" synthesises spectra, "picam" drives the LANSIS through
 # PICam -- the library already used for the Kuro.
@@ -200,8 +203,11 @@ camera_serial = ""
 
 # --- Where acquisitions are written ---------------------------------------
 [data]
-# Root of the data tree. Dated sub-folders (year/month/day) are created below
-# it. Leave empty to use <your home folder>/DeepLight_data instead.
+# Root of the data tree. Per-user, dated sub-folders (user/year/month/day) are
+# created below it. Leave empty to use <your home folder>/DeepLight_data instead.
+# The users offered in the save panels ARE the folders found here (except
+# logs, presets and year folders such as 2026): "New user..." in the menu
+# creates one, and deleting a folder removes that user.
 root = 'C:\Data'
 """
 
@@ -368,9 +374,98 @@ def log_folder() -> Path:
     return data_root() / "logs"
 
 
-def dated_data_folder(year: str, month: str = "", day: str = "") -> str:
-    """``<data root>/<year>[/<month>[/<day>]]`` as a string."""
-    path = data_root() / year
+GUEST_USER = "Guest"
+# Selected at start-up in the save panels, and never a valid choice: whoever
+# acquires has to pick their name first, so nothing lands in someone else's
+# folder by accident.
+NO_USER = "None"
+# Menu entry that creates a user; never a folder name either.
+NEW_USER_ENTRY = "New user..."
+
+# Folders of the data root that are not people: DeepLight's own, and the
+# year folders of the layout used before per-user folders (2026/...), left
+# where they are.
+_NON_USER_FOLDERS = {"logs", "presets"}
+_YEAR_FOLDER = re.compile(r"^\d{4}$")
+# Names Windows refuses for a folder.
+_FORBIDDEN_CHARACTERS = set('<>:"/\\|?*')
+_WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul"} | {f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)}
+_MAX_USER_NAME = 64
+
+
+def _is_user_folder_name(name: str) -> bool:
+    lowered = name.casefold()
+    return not (
+        lowered in _NON_USER_FOLDERS
+        or _YEAR_FOLDER.match(name)
+        or name.startswith((".", "_", "$"))
+        or name in (NO_USER, NEW_USER_ENTRY)
+    )
+
+
+def data_users() -> list[str]:
+    """Users offered in the save panels: the folders of the data root.
+
+    Sorted alphabetically, the guest last. Year folders, logs, presets and
+    hidden folders are not users. The guest is always offered -- its folder
+    is created at its first save -- so someone new always has somewhere to
+    save without creating a user.
+    """
+    try:
+        names = [p.name for p in data_root().iterdir()
+                 if p.is_dir() and _is_user_folder_name(p.name)]
+    except OSError:
+        names = []                       # no data root yet: only the guest
+    users = sorted((n for n in names if n.casefold() != GUEST_USER.casefold()), key=str.casefold)
+    return users + [GUEST_USER]
+
+
+def validate_user_name(name: str) -> str:
+    """The name as it will be used for the folder, or ValueError saying why not."""
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("The name is empty.")
+    if len(name) > _MAX_USER_NAME:
+        raise ValueError(f"The name is longer than {_MAX_USER_NAME} characters.")
+    bad = sorted({c for c in name if c in _FORBIDDEN_CHARACTERS or ord(c) < 32})
+    if bad:
+        shown = " ".join(repr(c) for c in bad)
+        raise ValueError(f"A folder name cannot contain {shown}.")
+    if name.endswith("."):
+        raise ValueError("A folder name cannot end with a dot.")
+    if name.split(".")[0].casefold() in _WINDOWS_DEVICE_NAMES:
+        raise ValueError(f"\"{name}\" is a name reserved by Windows.")
+    if not _is_user_folder_name(name):
+        raise ValueError(
+            f"\"{name}\" is reserved: logs, presets, year folders (2026...), "
+            f"\"{NO_USER}\" and names starting with '.', '_' or '$' are not users."
+        )
+    return name
+
+
+def create_user(name: str) -> str:
+    """Create ``<data root>/<name>`` and return the user name to select.
+
+    A user that already exists -- whatever the case of the letters, as
+    Windows sees it -- is returned as it is, nothing created.
+    """
+    name = validate_user_name(name)
+    for existing in data_users():
+        if existing.casefold() == name.casefold():
+            if existing == GUEST_USER:
+                (data_root() / existing).mkdir(parents=True, exist_ok=True)
+            return existing
+    (data_root() / name).mkdir(parents=True, exist_ok=True)
+    return name
+
+
+def dated_data_folder(year: str, month: str = "", day: str = "", user: str = "") -> str:
+    """``<data root>[/<user>]/<year>[/<month>[/<day>]]`` as a string."""
+    path = data_root()
+    user = str(user or "").strip()
+    if user:
+        path = path / user
+    path = path / year
     if month:
         path = path / month
     if day:
@@ -387,13 +482,15 @@ _MONTH_NAMES = (
 )
 
 
-def default_dated_folder(when: "datetime.date | None" = None) -> str:
-    """Default save folder: ``<data root>/YYYY/Month/DD``.
+def default_dated_folder(user: str = "", when: "datetime.date | None" = None) -> str:
+    """Default save folder: ``<data root>/<user>/YYYY/Month/DD``.
 
     The single source of the default save location, so the Save panel and the
-    Spectro panel cannot drift apart again.
+    Spectro panel cannot drift apart again. Without a user, the guest's
+    folder, so nothing lands back at the root.
     """
+    user = str(user or "").strip() or GUEST_USER
     day = when or datetime.date.today()
     return dated_data_folder(
-        f"{day.year:04d}", _MONTH_NAMES[day.month - 1], f"{day.day:02d}"
+        f"{day.year:04d}", _MONTH_NAMES[day.month - 1], f"{day.day:02d}", user=user
     )

@@ -7,6 +7,7 @@ from PySide6.QtCore import Signal, Qt
 
 from ...config import default_dated_folder
 from ..managers.Spectro_Stream import brillouin_storage_dtype, brillouin_storage_text, parse_binning
+from .User_Combo import NO_USER_PLACEHOLDER, UserComboBox, require_user
 from ..resources import icon_path
 from .Log_Widget import logger
 from PySide6.QtGui import QIcon, QDoubleValidator, QIntValidator
@@ -148,6 +149,7 @@ class SpectroPanelWidget(QWidget):
     sigStopClicked = Signal()
     settleTimeChanged = Signal(float)            # settle_ms
     sigRamanSettingsChanged = Signal(dict)       # see get_raman_settings()
+    sigUserChanged = Signal(str)                 # utilisateur sélectionné
 
     _BRILLOUIN_IMG_H = 1200
     _BRILLOUIN_IMG_W = 1200
@@ -403,44 +405,57 @@ class SpectroPanelWidget(QWidget):
         save_layout.setColumnStretch(1, 1)
         save_layout.setColumnStretch(2, 0)
 
-        default_folder = default_dated_folder()
+        # Utilisateur : le dossier par défaut devient
+        # <racine>/<utilisateur>/AAAA/Mois/JJ (liste dans config.py, [data] users)
+        user_label = QLabel("User")
+        user_label.setStyleSheet("color: white; font-weight: bold;")
+        save_layout.addWidget(user_label, 0, 0)
+        # "None" au démarrage : choix obligatoire avant d'acquérir.
+        self.user_combo = UserComboBox()
+        self.user_combo.setStyleSheet(COMBO_STYLE)
+        self.user_combo.setMinimumWidth(0)
+        self.user_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.user_combo.setMinimumContentsLength(1)
+        self.user_combo.sigUserChanged.connect(self._on_user_changed)
+        save_layout.addWidget(self.user_combo, 0, 1, 1, 2)
 
         folder_label = QLabel("Folder")
         folder_label.setStyleSheet("color: white; font-weight: bold;")
-        save_layout.addWidget(folder_label, 0, 0)
-        self.folder_line_edit = QLineEdit(default_folder)
+        save_layout.addWidget(folder_label, 1, 0)
+        self.folder_line_edit = QLineEdit()
+        self.folder_line_edit.setPlaceholderText(NO_USER_PLACEHOLDER)
         self.folder_line_edit.setStyleSheet(LINE_EDIT_STYLE)
         self.folder_line_edit.setMinimumWidth(0)
         self.folder_line_edit.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        save_layout.addWidget(self.folder_line_edit, 0, 1)
+        save_layout.addWidget(self.folder_line_edit, 1, 1)
         self.folder_button = QPushButton()
         self.folder_button.setIcon(QIcon(icon_path("folder.svg")))
         self.folder_button.setStyleSheet(BUTTON_STYLE)
         self.folder_button.setFixedWidth(28)
         self.folder_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.folder_button.clicked.connect(self.choose_folder)
-        save_layout.addWidget(self.folder_button, 0, 2)
+        save_layout.addWidget(self.folder_button, 1, 2)
 
         filename_label = QLabel("File Name")
         filename_label.setStyleSheet("color: white; font-weight: bold;")
-        save_layout.addWidget(filename_label, 1, 0)
+        save_layout.addWidget(filename_label, 2, 0)
         self.filename_line_edit = QLineEdit()
         self.filename_line_edit.setPlaceholderText("Spectro acquisition name")
         self.filename_line_edit.setStyleSheet(LINE_EDIT_STYLE)
         self.filename_line_edit.setMinimumWidth(0)
         self.filename_line_edit.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        save_layout.addWidget(self.filename_line_edit, 1, 1, 1, 2)
+        save_layout.addWidget(self.filename_line_edit, 2, 1, 1, 2)
 
         self.comment_text_edit = QPlainTextEdit()
         self.comment_text_edit.setPlaceholderText("Comments to be added to the spectro metadata")
         self.comment_text_edit.setStyleSheet(LINE_EDIT_STYLE)
         self.comment_text_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.comment_text_edit.setMinimumHeight(0)
-        save_layout.addWidget(self.comment_text_edit, 2, 0, 2, 3)
+        save_layout.addWidget(self.comment_text_edit, 3, 0, 2, 3)
 
         format_label = QLabel("File Format")
         format_label.setStyleSheet("color: white; font-weight: bold;")
-        save_layout.addWidget(format_label, 4, 0)
+        save_layout.addWidget(format_label, 5, 0)
         self.format_combo = QComboBox()
         self.format_combo.addItems(["OME-TIFF", "OME-Zarr", "HDF5-BLS"])
         self.format_combo.setToolTip(
@@ -453,7 +468,7 @@ class SpectroPanelWidget(QWidget):
         self.format_combo.setMinimumWidth(0)
         self.format_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.format_combo.setMinimumContentsLength(1)
-        save_layout.addWidget(self.format_combo, 4, 1, 1, 2)
+        save_layout.addWidget(self.format_combo, 5, 1, 1, 2)
 
         content_layout.addWidget(save_frame)
 
@@ -926,6 +941,9 @@ class SpectroPanelWidget(QWidget):
             )
             return
 
+        if not self.require_user():
+            return
+
         if not self.filename_line_edit.text().strip():
             QMessageBox.warning(
                 self,
@@ -943,6 +961,24 @@ class SpectroPanelWidget(QWidget):
     # ==========================================================
     # Public API
     # ==========================================================
+    def current_user(self) -> str:
+        """Selected user, or "" while "None" is selected."""
+        return self.user_combo.current_user()
+
+    def set_user(self, user: str):
+        """Select `user` ("" selects "None"; no-op if unknown or already selected)."""
+        self.user_combo.set_user(user)
+
+    def require_user(self) -> bool:
+        """True if a user is selected, otherwise warn (popup) and return False."""
+        return require_user(self, self.current_user())
+
+    def _on_user_changed(self, user: str):
+        # Même règle que le panneau Save : changer d'utilisateur ramène au
+        # dossier daté de cet utilisateur (vide pour "None").
+        self.folder_line_edit.setText(default_dated_folder(user) if user else "")
+        self.sigUserChanged.emit(user)
+
     def choose_folder(self):
         folder = QFileDialog.getExistingDirectory(
             self,
@@ -1049,6 +1085,7 @@ class SpectroPanelWidget(QWidget):
 
     def get_save_parameters(self):
         return {
+            "user": self.current_user(),
             "folder": self.folder_line_edit.text().strip(),
             "filename": self.filename_line_edit.text().strip(),
             "comment": self.comment_text_edit.toPlainText().strip(),

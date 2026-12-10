@@ -67,6 +67,7 @@ class RamanSpectrometer:
         self._rows = (0, 0)
         self._configured = None          # (exposure_ms, rows) last sent to the detector
         self._setting = None             # cached spectrograph setting
+        self._temperature = None         # last sensor_temperature_state(), + "read_at"
 
     # ---------- lifecycle ----------
     def connect(self) -> None:
@@ -89,6 +90,36 @@ class RamanSpectrometer:
                     logger.debug(f"[Raman] disconnecting {type(device).__name__} failed: {e}")
             self._configured = None
             self._setting = None
+            self._temperature = None
+
+    # ---------- detector cooling ----------
+    def _read_temperature(self) -> None:
+        """Read the cooling state now. Caller holds the lock."""
+        try:
+            state = dict(self.detector.sensor_temperature_state() or {})
+        except Exception as e:
+            logger.debug(f"[Raman] sensor temperature unavailable: {e}")
+            return
+        state["read_at"] = time.time()
+        self._temperature = state
+
+    def temperature_state(self) -> dict | None:
+        """The detector's cooling state, never waiting for an exposure.
+
+        Read afresh when the instruments are free; while an exposure holds
+        them -- it can last minutes -- the last value read is returned, and
+        acquire_spectrum() refreshes it after every spectrum. Never connects:
+        None until the detector has been opened by something else.
+        """
+        if self._lock.acquire(blocking=False):
+            try:
+                if getattr(self.detector, "connected", False):
+                    self._read_temperature()
+                else:
+                    self._temperature = None
+            finally:
+                self._lock.release()
+        return None if self._temperature is None else dict(self._temperature)
 
     # ---------- spectrograph ----------
     def _refresh_setting(self) -> dict:
@@ -227,6 +258,9 @@ class RamanSpectrometer:
                 logger.warning("[Raman] acquisition failed; the detector will be re-opened on the next one.")
                 raise
             values = (total / averages).astype(np.float32)
+            # The live view keeps the lock almost all the time: refresh the
+            # cooling state here, or the panel would freeze on the last value.
+            self._read_temperature()
 
             axis = self.spectral_axis()
             if axis.values.size != values.size:

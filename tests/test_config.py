@@ -86,9 +86,78 @@ def test_the_save_folder_is_dated_and_locale_independent():
     library, so a machine in another locale writes to the same folder."""
     import datetime
 
-    folder = cfg.default_dated_folder(datetime.date(2026, 9, 10))
+    folder = cfg.default_dated_folder("Stef", datetime.date(2026, 9, 10))
 
-    assert folder.endswith(("2026\\September\\10", "2026/September/10"))
+    assert folder.endswith(("Stef\\2026\\September\\10", "Stef/2026/September/10"))
+
+
+def test_each_user_saves_in_their_own_folder():
+    """<root>/<user>/YYYY/Month/DD: several people share the microscope."""
+    import datetime
+    from pathlib import Path
+
+    day = datetime.date(2026, 12, 7)
+    folder = Path(cfg.default_dated_folder("Chloé", when=day))
+
+    assert folder.relative_to(cfg.data_root()).parts == ("Chloé", "2026", "December", "07")
+
+
+def test_without_a_user_the_guest_folder_is_used():
+    """Nothing may land straight in <root>/YYYY any more."""
+    import datetime
+    from pathlib import Path
+
+    folder = Path(cfg.default_dated_folder(when=datetime.date(2026, 12, 7)))
+
+    assert folder.relative_to(cfg.data_root()).parts[0] == cfg.GUEST_USER
+
+
+@pytest.fixture
+def data_root(tmp_path, monkeypatch):
+    """A data root of our own, so the tests never touch C:\\Data."""
+    monkeypatch.setattr(cfg, "CONFIG", cfg.Section({"data": {"root": str(tmp_path)}}))
+    return tmp_path
+
+
+def test_the_users_are_the_folders_of_the_data_root(data_root):
+    """Year folders of the old layout, logs and presets are left alone and
+    are not people; the guest is always offered, last."""
+    for name in ("Théo", "chloé", "Stef", "2026", "logs", "presets", ".hidden", "_tmp"):
+        (data_root / name).mkdir()
+    (data_root / "notes.txt").write_text("a file, not a user")
+
+    assert cfg.data_users() == ["chloé", "Stef", "Théo", cfg.GUEST_USER]
+
+
+def test_a_missing_data_root_still_offers_the_guest(tmp_path, monkeypatch):
+    monkeypatch.setattr(cfg, "CONFIG", cfg.Section({"data": {"root": str(tmp_path / "absent")}}))
+
+    assert cfg.data_users() == [cfg.GUEST_USER]
+
+
+def test_a_new_user_is_a_new_folder_offered_from_then_on(data_root):
+    assert cfg.create_user("  Ana  ") == "Ana"
+
+    assert (data_root / "Ana").is_dir()
+    assert "Ana" in cfg.data_users()
+
+
+def test_an_existing_user_is_not_created_twice(data_root):
+    """Windows ignores the case of folder names: "stef" is Stef."""
+    (data_root / "Stef").mkdir()
+
+    assert cfg.create_user("stef") == "Stef"
+    assert sorted(p.name for p in data_root.iterdir()) == ["Stef"]
+
+
+@pytest.mark.parametrize("name", [
+    "", "   ", "a/b", "a\\b", "what?", "dots.", "CON", "com1", "2026", "logs",
+    "Presets", cfg.NO_USER, cfg.NEW_USER_ENTRY, ".hidden", "_tmp", "x" * 65,
+])
+def test_names_that_cannot_be_users_are_refused(data_root, name):
+    with pytest.raises(ValueError):
+        cfg.create_user(name)
+    assert list(data_root.iterdir()) == []
 
 
 def test_logs_and_presets_live_under_the_data_root():

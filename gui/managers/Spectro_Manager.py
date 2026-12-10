@@ -706,6 +706,7 @@ class SpectroManager(QObject):
     sigRamanLiveRunningChanged = Signal(bool)
     sigRamanSpectrographChanged = Signal(object)        # {"setting", "gratings", "axis"}
     sigRamanSpectrographBusy = Signal(bool)
+    sigRamanTemperature = Signal(object)                # dict (see RamanSpectrometer.temperature_state) or None
 
     _BRILLOUIN_SHAPE = (1200, 1200)
 
@@ -758,6 +759,14 @@ class SpectroManager(QObject):
         self._raman_spectrograph_busy = False
         self._threads = {}               # QThread -> (worker, on_finished)
 
+        # Température du capteur Raman : relevée tant que la chaîne existe, pour
+        # savoir quand le refroidissement est stabilisé ("locked"). Démarré au
+        # premier usage de la chaîne (cf. _raman), jamais il n'ouvre la caméra.
+        self._raman_chain = None
+        self._raman_temperature_timer = QTimer(self)
+        self._raman_temperature_timer.setInterval(2000)
+        self._raman_temperature_timer.timeout.connect(self._poll_raman_temperature)
+
     # ==========================================================
     # Threads de travail
     # ==========================================================
@@ -805,6 +814,7 @@ class SpectroManager(QObject):
         timeout only guards against an instrument that never answers.
         """
         deadline = time.monotonic() + float(timeout_s)
+        self._raman_temperature_timer.stop()
 
         def remaining_ms() -> int:
             return max(0, int((deadline - time.monotonic()) * 1000))
@@ -851,7 +861,22 @@ class SpectroManager(QObject):
             raise RuntimeError(
                 "Raman spectrometer unavailable" + (f": {reason}" if reason else "")
             )
+        self._raman_chain = raman
+        if not self._raman_temperature_timer.isActive():
+            self._raman_temperature_timer.start()
         return raman
+
+    @Slot()
+    def _poll_raman_temperature(self):
+        raman = self._raman_chain
+        if raman is None:
+            return
+        try:
+            state = raman.temperature_state()
+        except Exception as e:
+            logger.debug(f"[Spectro] Raman temperature poll failed: {e}")
+            state = None
+        self.sigRamanTemperature.emit(state)
 
     # ==========================================================
     # API publique demandée par MainWindow

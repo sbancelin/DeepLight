@@ -500,6 +500,18 @@ class SpectroWidget(QWidget):
 
         raman_controls_layout.addStretch(1)
 
+        # Refroidissement du capteur : vert = "locked" (stable à la consigne),
+        # orange = encore en train de refroidir. C'est ce qui dit quand on peut
+        # acquérir : tant qu'il refroidit, le niveau de noir dérive.
+        self.label_raman_temperature = QLabel()
+        self.label_raman_temperature.setToolTip(
+            "Detector sensor temperature / set point.\n"
+            "Green (locked): stable at the set point, ready to acquire.\n"
+            "Orange: still cooling -- the dark level drifts until it locks."
+        )
+        raman_controls_layout.addWidget(self.label_raman_temperature)
+        self.set_raman_temperature(None)
+
         # Rangée 2 : spectrographe. Le centre n'est envoyé que sur "Go" (ou
         # Entrée) : un tour de molette ne doit pas faire tourner le réseau à
         # chaque cran.
@@ -748,6 +760,31 @@ class SpectroWidget(QWidget):
         axis = dict(info.get("axis") or {})
         if axis:
             self._set_raman_axis_label(axis.get("unit", "pixel"), axis.get("note", ""))
+
+    def set_raman_temperature(self, state):
+        """Show the detector's cooling state (dict from the Raman chain, or None)."""
+        state = state or {}
+        temperature = state.get("temperature_c")
+        setpoint = state.get("setpoint_c")
+        status = state.get("status")
+
+        if temperature is None:
+            text, color = "Sensor: -- °C", "#888"
+        else:
+            text = f"Sensor: {float(temperature):.1f} °C"
+            if setpoint is not None:
+                text += f" / {float(setpoint):.0f} °C"
+            if status == "locked":
+                text += "  ✓ locked"
+                color = "#4caf50"
+            elif status == "faulted":
+                text += "  ✗ cooling fault"
+                color = "#e53935"
+            else:
+                text += f"  ({status})" if status else ""
+                color = "#ff9800"
+        self.label_raman_temperature.setText(text)
+        self.label_raman_temperature.setStyleSheet(f"color: {color}; font-weight: bold;")
 
     def set_raman_spectrograph_busy(self, busy: bool):
         self._raman_spectrograph_busy = bool(busy)

@@ -82,6 +82,16 @@ class RamanDetectorBase(CameraBackendBase):
         """Sensor temperature, or None where the camera does not report one."""
         return None
 
+    def sensor_temperature_state(self) -> dict:
+        """Cooling state: what tells whether the sensor is ready to acquire.
+
+        ``{"temperature_c", "setpoint_c", "status"}``, status being "locked"
+        (stable at the set point: the dark level no longer drifts),
+        "unlocked" (still cooling), "faulted", or None where the camera does
+        not say. Any of the three may be None.
+        """
+        return {"temperature_c": self.sensor_temperature_c(), "setpoint_c": None, "status": None}
+
     def describe(self) -> dict:
         """What the detector was doing, for the record beside every spectrum."""
         return {}
@@ -120,6 +130,12 @@ class MockRamanDetector(RamanDetectorBase):
     _BANDS = ((1001.0, 1.00, 6.0), (1450.0, 0.55, 18.0), (1660.0, 0.70, 22.0))
     _EXCITATION_NM = 785.0
 
+    #: Simulated cooling: from room temperature to the set point, exponentially.
+    _ROOM_C = 20.0
+    _SETPOINT_C = -70.0
+    _COOLING_TIME_CONSTANT_S = 20.0
+    _LOCK_TOLERANCE_C = 0.5
+
     def __init__(self, width: int = 1024, height: int = 128):
         super().__init__()
         self.width = int(width)
@@ -129,11 +145,33 @@ class MockRamanDetector(RamanDetectorBase):
         self._grooves_per_mm = 600.0
         self._center_nm = 870.0
         self._rng = np.random.default_rng()
+        self._cooling_since = None
 
     # ---- lifecycle -----------------------------------------------------
     def connect(self) -> None:
         self.connected = True
+        if self._cooling_since is None:
+            self._cooling_since = time.monotonic()
         logger.info("[RamanDetector] mock connected")
+
+    # ---- state ---------------------------------------------------------
+    def sensor_temperature_c(self) -> float | None:
+        if self._cooling_since is None:
+            return None
+        elapsed = time.monotonic() - self._cooling_since
+        decay = np.exp(-elapsed / self._COOLING_TIME_CONSTANT_S)
+        return float(self._SETPOINT_C + (self._ROOM_C - self._SETPOINT_C) * decay)
+
+    def sensor_temperature_state(self) -> dict:
+        temperature = self.sensor_temperature_c()
+        if temperature is None:
+            return {"temperature_c": None, "setpoint_c": None, "status": None}
+        locked = abs(temperature - self._SETPOINT_C) <= self._LOCK_TOLERANCE_C
+        return {
+            "temperature_c": temperature,
+            "setpoint_c": self._SETPOINT_C,
+            "status": "locked" if locked else "unlocked",
+        }
 
     def disconnect(self) -> None:
         self.connected = False
@@ -210,7 +248,7 @@ class MockRamanDetector(RamanDetectorBase):
             "rows": [int(start), int(count)],
             "binning": "on-chip (simulated)",
             "exposure_ms": float(self._exposure_ms),
-            "temperature_c": None,
+            "temperature_c": self.sensor_temperature_c(),
         }
 
 
@@ -241,6 +279,12 @@ def _picam_raman_class():
     #: picam.h: PicamParameter_SensorTemperatureReading = PI_V(FloatingPoint, None, 15)
     #: = (PicamConstraintType_None << 24) + (PicamValueType_FloatingPoint << 16) + 15.
     sensor_temperature_reading = (1 << 24) + (2 << 16) + 15
+    #: picam.h: PicamParameter_SensorTemperatureSetPoint = PI_V(FloatingPoint, Range, 14).
+    sensor_temperature_set_point = (2 << 24) + (2 << 16) + 14
+    #: picam.h: PicamParameter_SensorTemperatureStatus = PI_V(Enumeration, None, 16),
+    #: an enumeration read as an integer: PicamSensorTemperatureStatus.
+    sensor_temperature_status = (1 << 24) + (4 << 16) + 16
+    temperature_status_names = {1: "unlocked", 2: "locked", 3: "faulted"}
     #: picam.h: PicamParameter_ReadoutCount = PI_V(LargeInteger, Range, 40)
     #: = (PicamConstraintType_Range << 24) + (PicamValueType_LargeInteger << 16) + 40.
     readout_count_parameter = (2 << 24) + (6 << 16) + 40
@@ -474,26 +518,50 @@ def _picam_raman_class():
             return frame.sum(axis=0).astype(np.float32, copy=False)
 
         # ---- state -----------------------------------------------------
+        def _parameter_value(self, parameter: int, ctype, kinds=("Read", "Get")):
+            """A parameter's value, or None if the camera will not give it.
+
+            "Read" asks the hardware (Picam_ReadParameter*Value): what a
+            reading such as the sensor temperature needs -- "Get" returns the
+            value held by the parameter model. Each is tried in turn.
+            """
+            suffix = "FloatingPointValue" if ctype is piflt else "IntegerValue"
+            for kind in kinds:
+                function = getattr(self.lib, f"Picam_{kind}Parameter{suffix}", None)
+                if function is None:
+                    continue
+                function.argtypes = [PicamHandle, piint, POINTER(ctype)]
+                function.restype = piint
+                value = ctype(0)
+                err = int(function(self.camera, piint(parameter), byref(value)))
+                if err == 0:
+                    return value.value
+                logger.debug(f"[RamanDetector] Picam_{kind}Parameter{suffix}({parameter}) -> PicamError={err}")
+            return None
+
         def sensor_temperature_c(self) -> float | None:
+            return self.sensor_temperature_state()["temperature_c"]
+
+        def sensor_temperature_state(self) -> dict:
+            state = {"temperature_c": None, "setpoint_c": None, "status": None}
             if not self.connected:
-                return None
+                return state
             try:
-                getter = self.lib.Picam_GetParameterFloatingPointValue
-                getter.argtypes = [PicamHandle, piint, POINTER(piflt)]
-                getter.restype = piint
-                value = piflt(0.0)
-                self._check(
-                    getter(self.camera, piint(sensor_temperature_reading), byref(value)),
-                    "Picam_GetParameterFloatingPointValue(SensorTemperatureReading)",
-                )
-                return float(value.value)
+                reading = self._parameter_value(sensor_temperature_reading, piflt)
+                set_point = self._parameter_value(sensor_temperature_set_point, piflt, kinds=("Get",))
+                status = self._parameter_value(sensor_temperature_status, piint)
             except Exception as e:
                 logger.debug(f"[RamanDetector] temperature unavailable: {e}")
-                return None
+                return state
+            state["temperature_c"] = None if reading is None else float(reading)
+            state["setpoint_c"] = None if set_point is None else float(set_point)
+            state["status"] = None if status is None else temperature_status_names.get(int(status), f"code {int(status)}")
+            return state
 
         def describe(self) -> dict:
             start, count = self._rows
             exposure = (self._spectrum_params or {}).get("exposure_ms")
+            cooling = self.sensor_temperature_state()
             return {
                 "backend": "picam",
                 "camera": dict(getattr(self, "opened_camera", {}) or {}),
@@ -502,7 +570,9 @@ def _picam_raman_class():
                 "rows": [int(start), int(count)],
                 "binning": "on-chip" if self._onchip_binning else "software",
                 "exposure_ms": None if exposure is None else float(exposure),
-                "temperature_c": self.sensor_temperature_c(),
+                "temperature_c": cooling["temperature_c"],
+                "temperature_setpoint_c": cooling["setpoint_c"],
+                "temperature_status": cooling["status"],
             }
 
     return PiCamRamanDetector

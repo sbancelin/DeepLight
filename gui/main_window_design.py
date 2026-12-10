@@ -380,7 +380,7 @@ class MainWindowLayout:
         self.line_profile_panel = CollapsiblePanel("Line Profile", self.line_profile_widget, collapsed=True, preferred_content_height=300, parent=self.right_panel_dock.container)
         self.histogram_panel = CollapsiblePanel("Histogram", self.histogram_widget, collapsed=True, preferred_content_height=300, parent=self.right_panel_dock.container)
         self.frc_panel = CollapsiblePanel("FRC", self.frc_widget, collapsed=True, preferred_content_height=300, parent=self.right_panel_dock.container)
-        self.log_panel = CollapsiblePanel("Logs", self.log_widget, collapsed=False, preferred_content_height=200, parent=self.right_panel_dock.container)
+        self.log_panel = CollapsiblePanel("Logs", self.log_widget, collapsed=False, preferred_content_height=200, parent=self.right_panel_dock)
 
         self.right_panel_dock.add_panel(self.spectrum_cut_panel)
         self.right_panel_dock.add_panel(self.bipd_panel)
@@ -392,7 +392,9 @@ class MainWindowLayout:
         self.right_panel_dock.add_panel(self.line_profile_panel)
         self.right_panel_dock.add_panel(self.histogram_panel)
         self.right_panel_dock.add_panel(self.frc_panel)
-        self.right_panel_dock.add_panel(self.log_panel)
+        # Logs épinglés en bas du dock, hors de la zone qui défile : ils ne
+        # bougent plus quand on ouvre ou ferme les panneaux au-dessus.
+        self.right_panel_dock.set_bottom_widget(self.log_panel)
 
         window.addDockWidget(Qt.RightDockWidgetArea, self.right_panel_dock)
 
