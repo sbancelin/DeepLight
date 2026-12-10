@@ -5,6 +5,7 @@ from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal, QTimer, QThrea
 
 from ..widgets.Log_Widget import logger
 from .Raman_Detector import AcquisitionAborted
+from .Spectro_Stream import BIGTIFF_THRESHOLD_BYTES, brillouin_storage_dtype, brillouin_storage_text
 
 
 def _simulated_extinction_leak(hardware) -> float:
@@ -183,6 +184,7 @@ class _SpectroMappingWorker(QObject):
         mapping_started_t0,
         raman=None,
         extinction_guard=None,
+        stream=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -190,6 +192,12 @@ class _SpectroMappingWorker(QObject):
         self.positioner_manager = positioner_manager
         self.scan_parameters = dict(scan_parameters or {})
         self.modes = dict(modes or {})
+        self._brillouin_on = bool(self.modes.get("brillouin", False))
+        self._raman_on = bool(self.modes.get("raman", False))
+        # Spectro_Stream.SpectroStream: each point goes to disk as it is
+        # acquired, and the stream is closed when the map ends, however it
+        # ends. None: the map is held in the dataset's arrays, as it used to.
+        self.stream = stream
         self.brillouin_params = dict(brillouin_params or {})
         self.raman_params = dict(raman_params or {})
         self.save_params = dict(save_params or {})
@@ -216,6 +224,27 @@ class _SpectroMappingWorker(QObject):
     def stop(self):
         self._running = False
         self._cancel.set()
+
+    def _close_stream(self) -> str:
+        """Finish writing the map, whatever ended it. Returns where its data are.
+
+        Records the folder in the dataset ("saved_path"), and any write error
+        ("save_error"), for the window to report. Never raises: the map is
+        over either way, and what could be written is on disk.
+        """
+        self.sigStatusMessage.emit("Writing the last points to disk...")
+        try:
+            path = self.stream.close(self.dataset)
+        except Exception as e:
+            logger.exception(f"[Save] spectro map: closing its files FAILED: {type(e).__name__}: {e}")
+            if self.dataset is not None:
+                self.dataset["save_error"] = f"{type(e).__name__}: {e}"
+            return ""
+        if self.dataset is not None:
+            self.dataset["saved_path"] = path
+            if self.stream.error is not None:
+                self.dataset["save_error"] = f"{type(self.stream.error).__name__}: {self.stream.error}"
+        return f"{self.stream.points_written} point(s) saved in {path}"
 
     def _wait_axis_rel_target(self, axis: str, target_rel: float, timeout_s: float = 30.0):
         pm = self.positioner_manager
@@ -382,7 +411,9 @@ class _SpectroMappingWorker(QObject):
             seed=(1000003 + 97 * x_idx + 193 * y_idx + 389 * z_idx + 17 * t_index)
         )
         noise = rng.normal(loc=0.0, scale=max(2.0, 0.015 * scale), size=(full_h, full_w))
-        image = np.clip(image + noise, 0.0, None).astype(np.float32, copy=False)
+        # Whole counts within 16 bits, as the camera gives them: the map is
+        # stored in an integer type, which would otherwise round every frame.
+        image = np.rint(np.clip(image + noise, 0.0, 65535.0)).astype(np.float32, copy=False)
 
         roi = self._get_effective_brillouin_roi(params)
         x0 = int(roi["x"])
@@ -418,7 +449,7 @@ class _SpectroMappingWorker(QObject):
             raman_averages = max(1, int(self.raman_params.get("averages", 1) or 1))
             pixel_done = 0
 
-            if "brillouin_images" in self.dataset:
+            if self._brillouin_on:
                 prepare_fn = getattr(self.hardware, "prepare_brillouin_for_scan", None)
                 if prepare_fn is not None:
                     prepare_fn(self.brillouin_params)
@@ -426,8 +457,9 @@ class _SpectroMappingWorker(QObject):
             if self.extinction_guard is not None:
                 self.extinction_guard.on_status = self.sigStatusMessage.emit
 
-            if "raman_spectra" in self.dataset and self.raman is None:
+            if self._raman_on and self.raman is None:
                 raise RuntimeError("Raman mode is on but no Raman spectrometer is available.")
+            n_spectral = int(self.dataset.get("raman_n_spectral") or 0)
 
             for info in self.pixel_list:
                 if not self._running:
@@ -489,7 +521,7 @@ class _SpectroMappingWorker(QObject):
 
                 is_last_pixel = (lin + 1 >= total)
 
-                if "brillouin_images" in self.dataset:
+                if self._brillouin_on:
                     def acquire_brillouin(x=x, y=y, z=z, lin=lin):
                         frame = self._try_acquire_brillouin_from_hardware(self.brillouin_params)
                         if frame is None:
@@ -508,14 +540,17 @@ class _SpectroMappingWorker(QObject):
                             should_stop=self._cancel.is_set,
                             point_index=lin,
                         )
-                    self.dataset["brillouin_images"][t, z, y, x] = image
+                    if self.stream is not None:
+                        self.stream.write_brillouin(t, z, y, x, image, point_index=lin)
+                    else:
+                        self.dataset["brillouin_images"][t, z, y, x] = image
 
                     now = time.perf_counter()
                     if is_last_pixel or now - self._last_img_emit_t >= self._ui_period_s:
                         self._last_img_emit_t = now
                         self.sigImageUpdate.emit(image)
 
-                if "raman_spectra" in self.dataset:
+                if self._raman_on:
                     try:
                         spectrum = self.raman.acquire_spectrum(
                             raman_exposure_ms, raman_averages, cancel=self._cancel
@@ -525,16 +560,19 @@ class _SpectroMappingWorker(QObject):
                         # (pixel_valid stays False), the map ends here and is
                         # kept as far as it went.
                         break
-                    if spectrum.values.size != self.dataset["raman_spectra"].shape[-1]:
+                    if spectrum.values.size != n_spectral:
                         # The detector geometry changed mid-map (rows or
                         # binning edited in Settings): stop rather than file
                         # spectra that no longer match the recorded axis.
                         raise RuntimeError(
                             f"Raman spectrum of {spectrum.values.size} values, expected "
-                            f"{self.dataset['raman_spectra'].shape[-1]}: the detector "
+                            f"{n_spectral}: the detector "
                             "settings changed during the acquisition."
                         )
-                    self.dataset["raman_spectra"][t, z, y, x] = spectrum.values
+                    if self.stream is not None:
+                        self.stream.write_raman(t, z, y, x, spectrum.values, point_index=lin)
+                    else:
+                        self.dataset["raman_spectra"][t, z, y, x] = spectrum.values
 
                     now = time.perf_counter()
                     if is_last_pixel or now - self._last_spec_emit_t >= self._ui_period_s:
@@ -542,6 +580,9 @@ class _SpectroMappingWorker(QObject):
                         self.sigSpectrumUpdate.emit(spectrum)
 
                 self.dataset["pixel_valid"][t, z, y, x] = True
+                if self.stream is not None:
+                    # Listed in positions.csv once its data are written.
+                    self.stream.point_done(lin, (t, z, y, x), (x_um, y_um, z_um))
                 pixel_done += 1
                 self.sigProgress.emit(pixel_done, total)
 
@@ -626,6 +667,12 @@ class _SpectroMappingWorker(QObject):
                     self.dataset.setdefault("metadata", {})["bipd"] = self.extinction_guard.record()
                 except Exception as e:
                     logger.warning(f"[Spectro] BIPD state not recorded with the map: {e}")
+
+            if self.stream is not None:
+                saved = self._close_stream()
+                if outcome[0] == "failed" and saved:
+                    # The map failed, its data did not: say where they are.
+                    outcome = ("failed", f"{outcome[1]} -- {saved}")
 
             kind, payload = outcome
             if kind == "finished":
@@ -971,7 +1018,16 @@ class SpectroManager(QObject):
         raman_params,
         save_params=None,
         extinction_guard=None,
+        open_stream=None,
     ):
+        """Start a map in its own thread.
+
+        open_stream(dataset) -> SpectroStream (SaveManager.open_spectro_stream):
+        the map is written to disk point by point and never held whole in
+        memory; called before the first point, so a folder that cannot be
+        written refuses the map instead of losing it at the end. Without it,
+        the map is held in the dataset's arrays for the caller to save.
+        """
         if self.running:
             return
 
@@ -996,6 +1052,7 @@ class SpectroManager(QObject):
         self.current_pixel_index = 0
 
         raman = None
+        stream = None
         try:
             if bool(self._modes.get("raman", False)):
                 raman = self._raman()
@@ -1006,7 +1063,10 @@ class SpectroManager(QObject):
                 self._raman_params,
                 self._save_parameters,
                 raman=raman,
+                in_memory=open_stream is None,
             )
+            if open_stream is not None:
+                stream = open_stream(self.dataset)
         except Exception as e:
             self.sigFailed.emit(f"Spectro acquisition not started: {e}")
             return
@@ -1035,7 +1095,8 @@ class SpectroManager(QObject):
             dataset=self.dataset,
             mapping_started_t0=self._mapping_started_t0,
             raman=raman,
-            extinction_guard=extinction_guard if "brillouin_images" in self.dataset else None,
+            extinction_guard=extinction_guard if self._modes.get("brillouin", False) else None,
+            stream=stream,
         )
         self._mapping_worker.moveToThread(self._mapping_thread)
 
@@ -1372,7 +1433,16 @@ class SpectroManager(QObject):
         raman_params,
         save_params,
         raman=None,
+        in_memory=True,
     ):
+        """The map's description, positions and bookkeeping arrays.
+
+        in_memory: also allocate the Brillouin frames and Raman spectra of the
+        whole map, to be saved at the end. False when the map is streamed to
+        disk: only what describes the data is kept here -- the binning and
+        frame shape planned, the length of a spectrum -- and memory no longer
+        grows with the map.
+        """
         px = max(1, int(scan_parameters.get("pixels_x", 1) or 1))
         py = max(1, int(scan_parameters.get("pixels_y", 1) or 1))
         pz = max(1, int(scan_parameters.get("pixels_z", 1) or 1))
@@ -1436,7 +1506,11 @@ class SpectroManager(QObject):
             roi = self._get_effective_brillouin_roi(brillouin_params)
             h = int(roi["height"])
             w = int(roi["width"])
-            dataset["brillouin_images"] = np.zeros((pt, pz, py, px, h, w), dtype=np.float32)
+            binning = self._parse_binning_factor(brillouin_params)
+            dataset["brillouin_binning"] = binning
+            dataset["brillouin_planned_shape"] = (h, w)
+            if in_memory:
+                dataset["brillouin_images"] = np.zeros((pt, pz, py, px, h, w), dtype=np.float32)
 
             dataset["metadata"]["brillouin_roi"] = {
                 "enabled": bool(roi["enabled"]),
@@ -1454,14 +1528,24 @@ class SpectroManager(QObject):
             # hundred MB and one of several GB -- past 4 GB tifffile switches to
             # BigTIFF on its own -- and until it is said out loud it is invisible
             # until the file will not open.
-            nbytes = int(dataset["brillouin_images"].nbytes)
             crop = (f"ROI {w}x{h} at ({roi['x']},{roi['y']})" if roi["enabled"]
                     else f"no ROI -- the whole {roi['full_width']}x{roi['full_height']} field")
-            logger.notice(
-                f"[Brillouin] {pt * pz * py * px} point(s) x {w}x{h} px, {crop}, "
-                f"{nbytes / 2**30:.2f} GiB in memory and in the file"
-            )
-            if nbytes > 2 ** 32 - 2 ** 25:
+            n_points = pt * pz * py * px
+            if in_memory:
+                nbytes = int(dataset["brillouin_images"].nbytes)
+                logger.notice(
+                    f"[Brillouin] {n_points} point(s) x {w}x{h} px, {crop}, "
+                    f"{nbytes / 2**30:.2f} GiB in memory and in the file"
+                )
+            else:
+                nbytes = n_points * h * w * brillouin_storage_dtype(binning).itemsize
+                logger.notice(
+                    f"[Brillouin] {n_points} point(s) x {w}x{h} px, {crop}, stored as "
+                    f"{brillouin_storage_text(binning)}: {nbytes / 2**30:.2f} GiB uncompressed, "
+                    "written to disk point by point"
+                )
+            fmt = str((save_params or {}).get("format", "OME-TIFF")).upper()
+            if nbytes > BIGTIFF_THRESHOLD_BYTES and (in_memory or "TIF" in fmt):
                 logger.warning(
                     "[Brillouin] over 4 GiB: the OME-TIFF will be a BigTIFF, which "
                     "ImageJ's own reader does not open (Fiji reads it through "
@@ -1482,7 +1566,9 @@ class SpectroManager(QObject):
             n_spectral = int(axis.values.size)
             dataset["raman_axis"] = np.asarray(axis.values, dtype=np.float64)
             dataset["raman_axis_unit"] = axis.unit
-            dataset["raman_spectra"] = np.zeros((pt, pz, py, px, n_spectral), dtype=np.float32)
+            dataset["raman_n_spectral"] = n_spectral
+            if in_memory:
+                dataset["raman_spectra"] = np.zeros((pt, pz, py, px, n_spectral), dtype=np.float32)
 
             state = raman.state()
             excitation_nm = float(raman_params.get("excitation_nm", 0.0) or 0.0)
@@ -1491,7 +1577,7 @@ class SpectroManager(QObject):
             state["averages"] = max(1, int(raman_params.get("averages", 1) or 1))
             dataset["metadata"]["raman"] = state
 
-            nbytes = int(dataset["raman_spectra"].nbytes)
+            nbytes = pt * pz * py * px * n_spectral * 4
             logger.notice(
                 f"[Raman] {pt * pz * py * px} point(s) x {n_spectral} spectral pixels, "
                 f"axis in {axis.unit} ({axis.note}), {nbytes / 2**20:.1f} MiB"

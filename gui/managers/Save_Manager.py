@@ -13,6 +13,14 @@ import zarr
 from ..widgets.Log_Widget import logger
 from .Provenance import acquisition_provenance, physical_pixel_size_um
 from .Scan_Types import infer_image_axes
+from .Spectro_Stream import (
+    BRILLOUIN_ZARR,
+    METADATA_JSON,
+    POSITIONS_CSV,
+    RAMAN_ZARR,
+    SpectroStream,
+    _write_json_atomic,
+)
 
 NGFF_AXES_TCZYX = [
     {"name": "t", "type": "time"},
@@ -78,6 +86,10 @@ class SaveManager:
     REC:
       - OME-TIFF: buffered in RAM, then written at the end
       - OME-Zarr: streamed as it goes (TCZYX)
+
+    Spectro maps: written point by point as they are acquired
+    (open_spectro_stream, see Spectro_Stream); HDF5-BLS exported from the
+    streamed Zarr once the map is over (export_spectro_hdf5).
     """
 
     def __init__(self):
@@ -139,6 +151,52 @@ class SaveManager:
             current = current[..., ::2, ::2]
             levels.append(current)
         return levels
+
+    #: A write this large gets a line in the log before it starts, with the RAM
+    #: free at that moment: if it never ends -- the process frozen or killed --
+    #: that line is all that says what was being attempted.
+    LOG_START_ABOVE_BYTES = 256 * 2**20
+
+    @staticmethod
+    def _size_text(nbytes: int) -> str:
+        nbytes = int(nbytes)
+        return f"{nbytes / 2**30:.2f} GiB" if nbytes >= 2**30 else f"{nbytes / 2**20:.1f} MiB"
+
+    @staticmethod
+    def _ram_free_text() -> str:
+        try:
+            import psutil
+            vm = psutil.virtual_memory()
+            return f"{vm.available / 2**30:.1f} of {vm.total / 2**30:.1f} GiB RAM free"
+        except Exception:
+            return "RAM free unknown"
+
+    def _logged_write(self, what: str, nbytes: int, write, *args, **kwargs):
+        """Run one save, ``write(*args, **kwargs)``, and leave its trace in the log files.
+
+        notice and error rather than info: only those reach the session log on
+        disk, and a save is exactly what has to be traceable afterwards -- a
+        failed one most of all, whose message used to live only in a status
+        label. The failure is logged with its traceback and then raised again:
+        the caller still decides what the interface shows.
+        """
+        if int(nbytes) >= self.LOG_START_ABOVE_BYTES:
+            logger.notice(f"[Save] {what}: writing {self._size_text(nbytes)} ({self._ram_free_text()})")
+        t0 = time.perf_counter()
+        try:
+            path = write(*args, **kwargs)
+        except Exception as e:
+            logger.exception(
+                f"[Save] {what} FAILED after {time.perf_counter() - t0:.1f} s "
+                f"({self._size_text(nbytes)} of data, {self._ram_free_text()}): "
+                f"{type(e).__name__}: {e}"
+            )
+            raise
+        logger.notice(
+            f"[Save] {what} saved ({self._size_text(nbytes)}, "
+            f"{time.perf_counter() - t0:.1f} s): {path}"
+        )
+        return path
 
     def _warn_if_bigtiff(self, label: str, nbytes: int):
         """Say so before a write that will silently become a BigTIFF.
@@ -336,8 +394,15 @@ class SaveManager:
         """
         images_by_channel: channel -> 2D array, already transposed (exactly what is on screen)
         """
-        os.makedirs(folder, exist_ok=True)
         fmt = self._norm_fmt(fmt)
+        nbytes = 4 * sum(int(np.size(img)) for img in images_by_channel.values())   # float32
+        return self._logged_write(
+            f"view ({fmt})", nbytes, self._save_current_view,
+            folder, filename, fmt, comment, images_by_channel, scan_params,
+        )
+
+    def _save_current_view(self, folder, filename, fmt, comment, images_by_channel, scan_params) -> str:
+        os.makedirs(folder, exist_ok=True)
 
         if fmt == "OME-TIFF":
             return self.save_current_view_ome_tiff(folder, filename, comment, images_by_channel, scan_params)
@@ -455,6 +520,14 @@ class SaveManager:
         The same JSON sidecar as the TIFF saves goes next to it, so a figure
         pasted into a notebook can still be traced back to its acquisition.
         """
+        return self._logged_write(
+            f"snapshot{f' {channel}' if channel else ''} (PNG)",
+            4 * int(image.width()) * int(image.height()),
+            self._save_snapshot_png,
+            folder, filename, image, comment, scan_params, channel, scalebar_um,
+        )
+
+    def _save_snapshot_png(self, folder, filename, image, comment, scan_params, channel, scalebar_um) -> str:
         stem = (filename or "").strip()
         if channel and stem:
             stem = f"{stem}_{channel}"
@@ -498,6 +571,12 @@ class SaveManager:
 
         A JSON sidecar accompanies the file (scan params + mosaic + comment).
         """
+        return self._logged_write(
+            "mosaic (OME-TIFF)", 4 * int(np.size(mosaic)), self._save_mosaic,
+            folder, filename, comment, mosaic, scan_params, mosaic_params,
+        )
+
+    def _save_mosaic(self, folder, filename, comment, mosaic, scan_params, mosaic_params) -> str:
         os.makedirs(folder, exist_ok=True)
 
         arr = np.asarray(mosaic, dtype=np.float32)
@@ -611,16 +690,19 @@ class SaveManager:
             self._start_run_log(path, fmt_u, reps, Y, X)
 
             # buffer en RAM
+            shape = (reps, len(self._rec_channels), self._rec_z, Y, X)
+            nbytes = 4 * int(np.prod(shape))
+            logger.notice(
+                f"[Save] REC (OME-TIFF) started: {self._size_text(nbytes)} held in RAM "
+                f"until the end ({self._ram_free_text()}), then written to {path}"
+            )
             try:
-                self._rec_stack = np.zeros(
-                    (reps, len(self._rec_channels), self._rec_z, Y, X),
-                    dtype=np.float32
-                )
+                self._rec_stack = np.zeros(shape, dtype=np.float32)
                 self._rec_active = True
                 self._rec_mode = "ome-tiff"
                 return True
             except Exception as e:
-                logger.error(f"[REC] Could not allocate OME-TIFF buffer: {e}")
+                logger.exception(f"[REC] Could not allocate OME-TIFF buffer: {type(e).__name__}: {e}")
                 self.finish_rec_session()
                 return False
 
@@ -667,10 +749,14 @@ class SaveManager:
                 self._rec_active = True
                 self._rec_mode = "ome-zarr"
 
+                logger.notice(
+                    f"[Save] REC (OME-Zarr) started, written as it is acquired "
+                    f"({self._size_text(4 * int(np.prod(arr0.shape)))} at most): {path}"
+                )
                 return True
 
             except Exception as e:
-                logger.error(f"[REC] Could not start OME-Zarr session: {e}")
+                logger.exception(f"[REC] Could not start OME-Zarr session: {type(e).__name__}: {e}")
                 self.finish_rec_session()
                 return False
 
@@ -749,36 +835,47 @@ class SaveManager:
             self._rec_comment = ""
             self._rec_scan_params = {}
 
-        # écriture OME-TIFF hors du lock (I/O)
-        if mode == "ome-tiff" and path and stack is not None:
-            ome_metadata = {
-                "axes": "TCZYX",
-                "Channel": [{"Name": str(ch)} for ch in channels],
-            }
-            ome_metadata.update(self._ome_physical_size(scan_params))
+        try:
+            # écriture OME-TIFF hors du lock (I/O)
+            if mode == "ome-tiff" and path and stack is not None:
+                self._logged_write(
+                    "REC (OME-TIFF)", stack.nbytes, self._write_rec_tiff,
+                    path, stack, channels, comment, scan_params,
+                )
+            elif mode == "ome-zarr" and path:
+                logger.notice(f"[Save] REC (OME-Zarr) closed: {path}")
+        finally:
+            # After the write, so the log records whether the file actually
+            # landed, and closed whatever happened -- an aborted run keeps the
+            # log of why.
+            if had_log:
+                if path:
+                    logger.notice(f"[REC] session closed: {os.path.basename(path)}")
+                logger.close_run_file()
+                self._rec_log_path = None
 
-            self._warn_if_bigtiff("REC", stack.nbytes)
-            tifffile.imwrite(
-                path,
-                stack,  # (T,C,Z,Y,X)
-                photometric="minisblack",
-                metadata=ome_metadata,
-            )
+        return path
 
-            self._write_sidecar(
-                path, comment, scan_params,
-                channels=channels,
-                extra={"axes_numpy": "TCZYX"},
-            )
+    def _write_rec_tiff(self, path, stack, channels, comment, scan_params) -> str:
+        ome_metadata = {
+            "axes": "TCZYX",
+            "Channel": [{"Name": str(ch)} for ch in channels],
+        }
+        ome_metadata.update(self._ome_physical_size(scan_params))
 
-        # After the write, so the log records whether the file actually landed,
-        # and closed whatever happened -- an aborted run keeps the log of why.
-        if had_log:
-            if path:
-                logger.info(f"[REC] session closed: {os.path.basename(path)}")
-            logger.close_run_file()
-            self._rec_log_path = None
+        self._warn_if_bigtiff("REC", stack.nbytes)
+        tifffile.imwrite(
+            path,
+            stack,  # (T,C,Z,Y,X)
+            photometric="minisblack",
+            metadata=ome_metadata,
+        )
 
+        self._write_sidecar(
+            path, comment, scan_params,
+            channels=channels,
+            extra={"axes_numpy": "TCZYX"},
+        )
         return path
 
     # ---------- Spectro dataset ----------
@@ -786,7 +883,51 @@ class SaveManager:
     HDF5_BLS_VERSION = "1.0"
 
     def _write_hdf5_bls(self, path: str, dataset: dict, metadata: dict, comment: str) -> str:
-        """Write the Brillouin dataset as a single HDF5-BLS 1.0 file.
+        """HDF5-BLS file of a map held in memory (see _write_hdf5_bls_frames)."""
+        brillouin = None
+        if "brillouin_images" in dataset:
+            brillouin = np.asarray(dataset["brillouin_images"], dtype=np.float32)
+            if brillouin.ndim == 5:                   # (Z, Y, X, H, W) -> prepend T
+                brillouin = brillouin[np.newaxis]
+        raman = None
+        if "raman_spectra" in dataset:
+            raman = np.asarray(dataset["raman_spectra"], dtype=np.float32)
+            if raman.ndim == 4:
+                raman = raman[np.newaxis]
+        return self._write_hdf5_bls_frames(
+            path,
+            brillouin=brillouin,
+            raman=raman,
+            raman_layout="TZYXL",
+            raman_axis_block=self._raman_axis_block(dataset),
+            raman_state=dict((dataset.get("metadata") or {}).get("raman") or {}),
+            positions=self._positions_array(dataset),
+            metadata=metadata,
+            comment=comment,
+        )
+
+    def _write_hdf5_bls_frames(
+        self,
+        path: str,
+        *,
+        brillouin=None,
+        raman=None,
+        raman_layout: str = "TZYXL",
+        raman_axis_block: dict | None = None,
+        raman_state: dict | None = None,
+        positions=None,
+        metadata: dict | None = None,
+        comment: str = "",
+        provenance: dict | None = None,
+        progress=None,
+    ) -> str:
+        """Write a spectro map as a single HDF5-BLS 1.0 file, one frame at a time.
+
+        brillouin: (T, Z, Y, X, H, W); raman: (T, Z, Y, X, L) ("TZYXL") or
+        (T, L, Z, Y, X) as the Raman Zarr holds it ("TLZYX"). Either may be a
+        numpy array or a Zarr array: only one frame, or one map line of
+        spectra, is read at a time, so the memory used does not grow with the
+        map. progress(done, total) is called after each of them.
 
         The layout follows the HDF5_BLS reference package (v1.0.1), read from
         its own source rather than guessed: a root "Brillouin" group carrying
@@ -806,6 +947,25 @@ class SaveManager:
         structure ourselves keeps the format without pinning the whole project
         to a newer interpreter.
         """
+        metadata = dict(metadata or {})
+        n_frames = int(np.prod(brillouin.shape[:4])) if brillouin is not None else 0
+        if raman is not None:
+            if raman_layout == "TZYXL":
+                r_t, r_z, r_y, r_x, r_l = (int(v) for v in raman.shape)
+            else:
+                r_t, r_l, r_z, r_y, r_x = (int(v) for v in raman.shape)
+            n_lines = r_t * r_z * r_y
+        else:
+            n_lines = 0
+        total = max(1, n_frames + n_lines)
+        done = 0
+
+        def step():
+            nonlocal done
+            done += 1
+            if progress is not None:
+                progress(done, total)
+
         with h5py.File(path, "w") as h5:
             root = h5.create_group("Brillouin")
             root.attrs["Brillouin_type"] = "Root"
@@ -814,13 +974,16 @@ class SaveManager:
             measure = root.create_group("Measure")
             measure.attrs["Brillouin_type"] = "Measure"
 
-            if "brillouin_images" in dataset:
-                arr = np.asarray(dataset["brillouin_images"], dtype=np.float32)
-                if arr.ndim == 5:                    # (Z, Y, X, H, W) -> prepend T
-                    arr = arr[np.newaxis]
+            if brillouin is not None:
+                shape = tuple(int(v) for v in brillouin.shape)
                 raw = measure.create_dataset(
-                    "Raw data", data=arr, compression="gzip", compression_opts=4
+                    "Raw data", shape=shape, dtype=brillouin.dtype,
+                    chunks=(1, 1, 1, 1) + shape[4:],
+                    compression="gzip", compression_opts=4,
                 )
+                for index in np.ndindex(*shape[:4]):
+                    raw[index] = brillouin[index]
+                    step()
                 raw.attrs["Brillouin_type"] = "Raw_data"
                 raw.attrs["Dimensions"] = "T, Z, Y, X, camera_y, camera_x"
                 # No "Frequency" abscissa: the Brillouin frequency of each
@@ -828,27 +991,35 @@ class SaveManager:
                 # (It used to be filled with the *Raman* wavelengths whenever
                 # the two lengths happened to match -- another axis entirely.)
 
-            if "raman_spectra" in dataset:
+            if raman is not None:
                 # Raman beside the Brillouin tree, not inside it: HDF5-BLS has
                 # no vocabulary for it, and a reader of the standard should
                 # find exactly the standard under /Brillouin.
-                raman = h5.create_group("Raman")
-                spectra = np.asarray(dataset["raman_spectra"], dtype=np.float32)
-                if spectra.ndim == 4:
-                    spectra = spectra[np.newaxis]
-                data = raman.create_dataset(
-                    "spectra", data=spectra, compression="gzip", compression_opts=4
+                group = h5.create_group("Raman")
+                data = group.create_dataset(
+                    "spectra", shape=(r_t, r_z, r_y, r_x, r_l), dtype=np.float32,
+                    chunks=(1, 1, 1, r_x, r_l),
+                    compression="gzip", compression_opts=4,
                 )
+                for t in range(r_t):
+                    for z in range(r_z):
+                        for y in range(r_y):
+                            if raman_layout == "TZYXL":
+                                line = np.asarray(raman[t, z, y])                # (X, L)
+                            else:
+                                line = np.asarray(raman[t, :, z, y, :]).T        # (L, X) -> (X, L)
+                            data[t, z, y] = line
+                            step()
                 data.attrs["Dimensions"] = "T, Z, Y, X, spectral"
-                axis_block = self._raman_axis_block(dataset)
-                axis = raman.create_dataset(
+                axis_block = dict(raman_axis_block or {})
+                axis = group.create_dataset(
                     "axis", data=np.asarray(axis_block.get("values", []), dtype=np.float64)
                 )
                 axis.attrs["Unit"] = str(axis_block.get("unit", "pixel"))
                 axis.attrs["Note"] = str(axis_block.get("note", ""))
-                self._write_h5_attrs(raman, "RAMAN", dict((dataset.get("metadata") or {}).get("raman") or {}))
+                self._write_h5_attrs(group, "RAMAN", dict(raman_state or {}))
 
-            positions = self._positions_array(dataset)
+            positions = np.zeros((0,), dtype=np.float32) if positions is None else np.asarray(positions)
             if positions.size:
                 pos = measure.create_dataset("Positions", data=positions)
                 pos.attrs["Brillouin_type"] = "Other"
@@ -870,7 +1041,8 @@ class SaveManager:
 
             # Same provenance as the other formats, flattened into the attribute
             # naming HDF5-BLS uses, so a .h5 is as traceable as a .tif sidecar.
-            self._write_h5_attrs(measure, "PROVENANCE", self._provenance({}, comment))
+            self._write_h5_attrs(measure, "PROVENANCE",
+                                 provenance if provenance else self._provenance({}, comment))
 
         return path
 
@@ -895,9 +1067,13 @@ class SaveManager:
         Detector pixels unless a calibration applied when the map started; the
         note says which, and why.
         """
-        if "raman_spectra" not in dataset:
+        if "raman_spectra" in dataset:
+            n_pixels = int(np.asarray(dataset["raman_spectra"]).shape[-1])
+        elif dataset.get("raman_n_spectral"):
+            # A map streamed to disk: no array in memory, only its length.
+            n_pixels = int(dataset["raman_n_spectral"])
+        else:
             return {}
-        n_pixels = int(np.asarray(dataset["raman_spectra"]).shape[-1])
         values = dataset.get("raman_axis")
         unit = str(dataset.get("raman_axis_unit", "pixel") or "pixel")
         if values is None:
@@ -967,6 +1143,29 @@ class SaveManager:
         dataset: dict,
         fmt: str = "OME-TIFF",
     ) -> str:
+        """Save a spectro map (layout: see _save_spectro_dataset), and log it.
+
+        The size logged is what the map holds in memory -- the Brillouin frames
+        and the Raman spectra -- since that is what the write has to get through.
+        """
+        nbytes = sum(
+            int(getattr(dataset.get(key), "nbytes", 0) or 0)
+            for key in ("brillouin_images", "raman_spectra")
+        )
+        acquired, planned = self._points_acquired(dataset)
+        return self._logged_write(
+            f"spectro map ({self._norm_fmt(fmt)}, {acquired}/{planned} points)", nbytes,
+            self._save_spectro_dataset, folder, filename, comment, dataset, fmt,
+        )
+
+    def _save_spectro_dataset(
+        self,
+        folder: str,
+        filename: str,
+        comment: str,
+        dataset: dict,
+        fmt: str = "OME-TIFF",
+    ) -> str:
         """
         Save a spectro dataset in a plain layout:
 
@@ -1011,8 +1210,20 @@ class SaveManager:
 
         metadata_block = dict(dataset.get("metadata", {}) or {})
         points_acquired, points_planned = self._points_acquired(dataset)
+        metadata = self._spectro_metadata(dataset, comment, points_acquired, points_planned)
+        metadata["data_files"] = {}
 
-        metadata = {
+        self._write_spectro_files(root_path, fmt, comment, dataset, metadata, metadata_block)
+        self._write_json(os.path.join(root_path, "metadata.json"), metadata)
+
+        return root_path
+
+    def _spectro_metadata(self, dataset: dict | None, comment: str,
+                          points_acquired: int, points_planned: int) -> dict:
+        """Body of a spectro map's metadata.json, the same whichever way it is written."""
+        dataset = dataset or {}
+        metadata_block = dict(dataset.get("metadata", {}) or {})
+        return {
             # The spectro grid has its own geometry below, so the provenance
             # here is the part that does not depend on it: build, optics, lasers.
             "provenance": self._provenance({}, comment),
@@ -1064,9 +1275,23 @@ class SaveManager:
                     "Y": "mapping y index",
                     "X": "mapping x index",
                 },
+                "brillouin_ome_zarr": {
+                    "axes": "t, z, y, x, cam_y, cam_x",
+                    "t": "repetition index",
+                    "z, y, x": "mapping indices; positions.csv gives each point's stage position",
+                    "cam_y, cam_x": "camera image",
+                },
+                "raman_ome_zarr": {
+                    "axes": "t, spectral, z, y, x",
+                    "spectral": "detector pixel, or wavelength via raman_axis.csv",
+                    "z, y, x": "mapping indices",
+                },
             },
         }
 
+    def _write_spectro_files(self, root_path: str, fmt: str, comment: str, dataset: dict,
+                             metadata: dict, metadata_block: dict) -> None:
+        """The data files of a map held in memory, written at the end of it."""
         # Un seul fichier de positions dans tous les cas
         positions_csv_name = "positions.csv"
         self._write_positions_csv(os.path.join(root_path, positions_csv_name), dataset)
@@ -1225,6 +1450,109 @@ class SaveManager:
 
             metadata["data_files"]["raman"] = out_name
 
-        self._write_json(os.path.join(root_path, "metadata.json"), metadata)
+    # ---------- Spectro map streamed to disk ----------
 
-        return root_path
+    def open_spectro_stream(
+        self,
+        folder: str,
+        filename: str,
+        comment: str,
+        dataset: dict,
+        fmt: str = "OME-TIFF",
+    ) -> SpectroStream:
+        """Create a map's folder and start writing it as it is acquired.
+
+        The way a map is saved now (see Spectro_Stream): called when the map
+        starts, so a folder that cannot be written refuses the map before it
+        begins, not after it. The SpectroMappingWorker hands each point to the
+        returned stream and closes it at the end. HDF5-BLS maps are streamed
+        to OME-Zarr; export_spectro_hdf5 makes the .h5 from it afterwards.
+        """
+        fmt = self._norm_fmt(fmt)
+        if fmt not in ("OME-TIFF", "OME-ZARR", "HDF5-BLS"):
+            raise ValueError(f"Unsupported spectro format: {fmt}")
+
+        try:
+            root_path = make_unique_path(folder, filename, ext="", default_stem="SPECTRO")
+            metadata_block = dict(dataset.get("metadata", {}) or {})
+            created = self._now_iso()
+
+            def metadata_fn(ds, acquired, planned):
+                payload = self._spectro_metadata(ds if ds is not None else dataset,
+                                                 comment, acquired, planned)
+                payload["created"] = created
+                return payload
+
+            stream = SpectroStream(
+                root_path,
+                fmt,
+                dataset.get("grid_shape", (1, 1, 1, 1)),
+                metadata_fn,
+                brillouin_binning=dataset.get("brillouin_binning"),
+                planned_frame_shape=dataset.get("brillouin_planned_shape"),
+                raman_axis_block=self._raman_axis_block(dataset) or None,
+                raman_scale_um=self._spectro_steps_um(metadata_block),
+                comment=comment,
+            )
+            stream.open(dataset)
+        except Exception as e:
+            logger.exception(f"[Save] spectro map: the files could not be created in "
+                             f"{folder!r}: {type(e).__name__}: {e}")
+            raise
+
+        via = " as OME-Zarr, the .h5 exported at the end" if fmt == "HDF5-BLS" else ""
+        logger.notice(f"[Save] spectro map ({fmt}) written to disk as it is acquired{via}: "
+                      f"{root_path} ({self._ram_free_text()})")
+        return stream
+
+    @staticmethod
+    def _read_positions_csv(path: str) -> np.ndarray:
+        """(x, y, z) in µm of every point listed in a map's positions.csv."""
+        rows = []
+        with open(path, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                rows.append((float(row["x_um"]), float(row["y_um"]), float(row["z_um"])))
+        return np.asarray(rows, dtype=np.float32).reshape(-1, 3)
+
+    def export_spectro_hdf5(self, root_path: str, progress=None) -> str:
+        """The HDF5-BLS file of a map streamed to disk, written inside its folder.
+
+        Read from the map's Zarr one frame at a time, so the memory used does
+        not depend on the size of the map; the Zarr is left as it is, and stays
+        the reference should the export fail. progress(done, total) is called
+        after each frame or line of spectra. Returns the .h5 path.
+        """
+        b_path = os.path.join(root_path, BRILLOUIN_ZARR)
+        r_path = os.path.join(root_path, RAMAN_ZARR)
+        brillouin = zarr.open_group(b_path, mode="r")["0"] if os.path.isdir(b_path) else None
+        raman = zarr.open_group(r_path, mode="r")["0"] if os.path.isdir(r_path) else None
+        if brillouin is None and raman is None:
+            raise FileNotFoundError(f"no Zarr data to export in {root_path}")
+        nbytes = sum(int(a.nbytes) for a in (brillouin, raman) if a is not None)
+        name = os.path.basename(os.path.normpath(root_path))
+        path = make_unique_path(root_path, name, ext=".h5", default_stem="SPECTRO")
+        return self._logged_write(
+            "HDF5-BLS export", nbytes,
+            self._export_spectro_hdf5, root_path, path, brillouin, raman, progress,
+        )
+
+    def _export_spectro_hdf5(self, root_path, path, brillouin, raman, progress) -> str:
+        meta_path = os.path.join(root_path, METADATA_JSON)
+        with open(meta_path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        self._write_hdf5_bls_frames(
+            path,
+            brillouin=brillouin,
+            raman=raman,
+            raman_layout="TLZYX",
+            raman_axis_block=meta.get("raman_axis") or {},
+            raman_state=meta.get("raman") or {},
+            positions=self._read_positions_csv(os.path.join(root_path, POSITIONS_CSV)),
+            metadata=meta,
+            comment=meta.get("comment", ""),
+            provenance=meta.get("provenance"),
+            progress=progress,
+        )
+        meta.setdefault("data_files", {})["hdf5_bls"] = os.path.basename(path)
+        _write_json_atomic(meta_path, meta)
+        return path

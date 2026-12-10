@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 
 from ...config import default_dated_folder
+from ..managers.Spectro_Stream import brillouin_storage_dtype, brillouin_storage_text, parse_binning
 from ..resources import icon_path
 from .Log_Widget import logger
 from PySide6.QtGui import QIcon, QDoubleValidator, QIntValidator
@@ -150,7 +151,6 @@ class SpectroPanelWidget(QWidget):
 
     _BRILLOUIN_IMG_H = 1200
     _BRILLOUIN_IMG_W = 1200
-    _BRILLOUIN_BYTES_PER_PIXEL = 4
 
     _RAMAN_POINTS = 1024
     _RAMAN_BYTES_PER_POINT = 4
@@ -173,6 +173,7 @@ class SpectroPanelWidget(QWidget):
         self._raman_exposure_ms = 100.0
         self._raman_averages = 1
         self._raman_spectral_pixels = self._RAMAN_POINTS   # until the detector says
+        self._brillouin_binning = 1                        # until the Spectro tab says
         self._stage_speed_mm_s = SPECTRO_SETTINGS_DEFAULTS["stage_speed_mm_s"]
 
         # Raman (Settings) : enregistré avec la carte ; la calibration est la
@@ -366,7 +367,26 @@ class SpectroPanelWidget(QWidget):
         self.estimated_size_edit = QLineEdit("—")
         self.estimated_size_edit.setReadOnly(True)
         self.estimated_size_edit.setStyleSheet(READONLY_LINEEDIT_STYLE)
+        self.estimated_size_edit.setToolTip(
+            "Data written to disk, uncompressed.\n"
+            "OME-Zarr compresses it without loss (LZ4), usually to less.\n"
+            "HDF5-BLS keeps the Zarr and adds the .h5 exported from it."
+        )
         est_layout.addWidget(self.estimated_size_edit, 0, 3)
+
+        lbl_type = QLabel("Data type")
+        lbl_type.setStyleSheet("color: white; font-weight: bold;")
+        est_layout.addWidget(lbl_type, 1, 0)
+        self.data_type_edit = QLineEdit("—")
+        self.data_type_edit.setReadOnly(True)
+        self.data_type_edit.setStyleSheet(READONLY_LINEEDIT_STYLE)
+        self.data_type_edit.setToolTip(
+            "How the map's values are stored, set by the Brillouin binning:\n"
+            "1×1: uint16, the camera's own counts (0-65535), nothing lost.\n"
+            "Binned: uint32, since the sum of several pixels can pass 65535.\n"
+            "Raman spectra are averages of exposures: float32."
+        )
+        est_layout.addWidget(self.data_type_edit, 1, 1, 1, 3)
 
         content_layout.addWidget(est_frame)
 
@@ -869,6 +889,7 @@ class SpectroPanelWidget(QWidget):
         total_bytes = 0.0
         has_any_mode = False
 
+        types = []
         if self.button_brillouin.isChecked():
             roi = dict(self._brillouin_roi_state or {})
             if bool(roi.get("enabled", False)):
@@ -877,17 +898,24 @@ class SpectroPanelWidget(QWidget):
             else:
                 img_h = self._BRILLOUIN_IMG_H
                 img_w = self._BRILLOUIN_IMG_W
+            # The ROI is in sensor pixels; the camera returns it binned.
+            b = self._brillouin_binning
+            img_h, img_w = max(1, img_h // b), max(1, img_w // b)
             has_any_mode = True
-            total_bytes += img_h * img_w * 4 * n_pix
+            total_bytes += img_h * img_w * brillouin_storage_dtype(b).itemsize * n_pix
+            types.append(brillouin_storage_text(b))
 
         if self.button_raman.isChecked():
             has_any_mode = True
             total_bytes += self._raman_spectral_pixels * self._RAMAN_BYTES_PER_POINT * n_pix
+            types.append("Raman float32")
 
         if not has_any_mode:
             self.estimated_size_edit.setText("—")
+            self.data_type_edit.setText("—")
         else:
             self.estimated_size_edit.setText(self._format_bytes(total_bytes * pix_t))
+            self.data_type_edit.setText(" · ".join(types))
 
     def _on_acquire_clicked(self):
         if not self.button_brillouin.isChecked() and not self.button_raman.isChecked():
@@ -950,6 +978,11 @@ class SpectroPanelWidget(QWidget):
             "width": int(roi.get("width", 1200)),
             "height": int(roi.get("height", 1200)),
         }
+        self._update_derived_values()
+
+    def set_brillouin_binning(self, binning):
+        """The Brillouin camera's binning ("2x2" or 2): sets the data type and the size."""
+        self._brillouin_binning = parse_binning(binning)
         self._update_derived_values()
 
     def set_brillouin_exposure_ms(self, ms: float):

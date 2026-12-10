@@ -1,6 +1,7 @@
 import os
 import sys
 import threading
+import traceback
 from datetime import datetime
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                 QPushButton, QTextEdit, QApplication)
@@ -156,13 +157,15 @@ class _AppLogger(QObject):
 
         # Full date and milliseconds in the files: a line read weeks later has
         # to say which day it belongs to, and acquisition timing is in ms.
-        line = f"{now.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} {label} {msg}\n"
+        self._write_files(f"{now.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} {label} {msg}\n")
+
+    def _write_files(self, text: str):
         with self._file_lock:
             for handle in (self._session_file, self._run_file):
                 if handle is None:
                     continue
                 try:
-                    handle.write(line)
+                    handle.write(text)
                     handle.flush()      # a crash is exactly when the tail matters
                 except (OSError, ValueError):
                     pass
@@ -185,6 +188,21 @@ class _AppLogger(QObject):
 
     def error(self, msg: str):
         self._emit("error", msg)
+
+    def exception(self, msg: str):
+        """An error, from inside an ``except`` block, with its traceback.
+
+        One line in the panel, as for error(); the traceback goes to the
+        console and the log files only, where it is read afterwards to find
+        out what actually failed -- in the panel it would be a wall of red,
+        and its ``<module>`` lines would be taken for HTML tags.
+        """
+        self._emit("error", msg)
+        trace = traceback.format_exc()
+        if not trace or trace.startswith("NoneType: None"):
+            return                       # not called from an except block
+        print(trace, file=sys.stderr, flush=True)
+        self._write_files("".join(f"    {line}\n" for line in trace.rstrip().splitlines()))
 
 
 logger = _AppLogger()

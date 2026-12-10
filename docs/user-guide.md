@@ -260,6 +260,35 @@ spectral axis for what it is; HDF5 keeps the cube under `/Raman`.
 LightField and DeepLight cannot hold the instruments at the same time: close
 LightField after calibrating, before starting DeepLight.
 
+### Maps on disk
+
+A Brillouin or Raman map is written to disk point by point while it runs, into
+the folder named in the Spectro panel when **Acquire** is pressed. It is never
+held whole in memory, so its size is limited by the disk, not the RAM. If the
+map stops early, fails, or the program is killed, every point acquired so far
+is already on disk. `positions.csv` lists exactly those points, and
+`metadata.json` says `"in_progress": true` until the map ends normally.
+
+- **OME-Zarr** writes one file per point, compressed without loss (LZ4).
+  napari and Python's `zarr` open it directly; Fiji needs a Zarr plugin.
+- **OME-TIFF** is a single file, created at its final size when the first frame
+  arrives and filled in place. It is not compressed. Over 4 GiB it is a
+  BigTIFF: Fiji opens it through Bio-Formats, but ImageJ's own TIFF reader
+  does not.
+- **HDF5-BLS** is written as OME-Zarr during the map. Once the map is over, the
+  `.h5` is exported from the Zarr inside the same folder, in the background,
+  at roughly 30 MB/s. The Zarr is kept: if the export fails, the map is still
+  complete in the Zarr.
+
+Brillouin frames are stored as whole camera counts:
+
+- **uint16** at 1×1 binning, the camera's own 16 bits, nothing lost and half
+  the size of float32;
+- **uint32** when binned, since a sum of several pixels can exceed 65535.
+
+The panel shows the type next to the estimated size. Raman spectra are averages
+of exposures, so they are stored as float32.
+
 Every instrument runs against a software mock until the hardware is present,
 selected per instrument in the configuration file.
 

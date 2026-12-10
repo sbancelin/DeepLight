@@ -1,9 +1,11 @@
 from PySide6.QtWidgets import QMainWindow, QFileDialog, QMessageBox
 from PySide6.QtGui import QIcon, QGuiApplication, QPixmap, QPainter, QColor
-from PySide6.QtCore import Slot, QTimer, Qt
+from PySide6.QtCore import QObject, Signal, Slot, QTimer, Qt
 
 import json
 import os
+import threading
+import time
 from datetime import datetime
 
 import numpy as np
@@ -39,6 +41,17 @@ from .widgets.Positions_Widget import POSITION_AXES
 #: shutter icon -- Qt's own confirmation dialogs default to a blue "?"
 #: instead, which is the only icon in the app that doesn't match.
 ACCENT_ORANGE = "#FF7700"
+
+
+class _ExportSignals(QObject):
+    """Reports of an HDF5-BLS export running in a plain thread, back to the window.
+
+    Emitted from that thread; the window's slots run in its own, queued.
+    """
+
+    progress = Signal(int, int)
+    done = Signal(str)
+    failed = Signal(str)
 
 
 def _orange_question_icon(size: int = 64) -> QPixmap:
@@ -367,6 +380,9 @@ class MainWindow(QMainWindow):
         sp.sigSpectroModeChanged.connect(sw.set_modes)
         sp.sigSpectroModeChanged.connect(self._on_spectro_mode_changed)
         sw.sigBrillouinRoiChanged.connect(sp.set_brillouin_roi_state)
+        # The binning sets how a map is stored (uint16 or uint32) and its size.
+        sw.combo_brillouin_binning.currentTextChanged.connect(sp.set_brillouin_binning)
+        sp.set_brillouin_binning(sw.combo_brillouin_binning.currentText())
         sp.sigAcquireClicked.connect(self._on_spectro_acquire_clicked)
         sp.sigStopClicked.connect(self._on_spectro_stop_clicked)
         sp.settleTimeChanged.connect(self.ui.scan_widget.set_settle_ms)
@@ -540,10 +556,10 @@ class MainWindow(QMainWindow):
                 if not (path.lower().endswith(".tif") or path.lower().endswith(".tiff")):
                     path += ".tif"
                 tifffile.imwrite(path, img)
-            logger.info(f"[Spectro] Brillouin image saved: {path}")
+            logger.notice(f"[Save] Brillouin image saved: {path}")
             self._on_spectro_status_changed("Image saved")
         except Exception as e:
-            logger.error(f"[Spectro] Save failed: {e}")
+            logger.exception(f"[Save] Brillouin image FAILED ({path}): {type(e).__name__}: {e}")
             self._on_spectro_status_changed(f"Save failed: {e}")
 
     @Slot()
@@ -580,6 +596,19 @@ class MainWindow(QMainWindow):
                     enabled=self.ui.bipd_widget.auto_lc_enabled(),
                 )
 
+            # The map is written to disk point by point from its start (see
+            # Spectro_Stream): its folder, name and format are those of the
+            # moment it starts, and the optics recorded with it too.
+            self._push_save_context()
+            self._spectro_save_format = save_params.get("format", "OME-TIFF")
+            folder = save_params.get("folder", "")
+            filename = save_params.get("filename", "") or "SPECTRO"
+            comment = save_params.get("comment", "")
+            fmt = self._spectro_save_format
+
+            def open_stream(dataset):
+                return self.save_manager.open_spectro_stream(folder, filename, comment, dataset, fmt)
+
             self.spectro_manager.start_mapping(
                 scan_parameters=acquisition_params,
                 modes=modes,
@@ -587,6 +616,7 @@ class MainWindow(QMainWindow):
                 raman_params=raman_params,
                 save_params=save_params,
                 extinction_guard=extinction_guard,
+                open_stream=open_stream,
             )
 
             # start_mapping reports a refusal through sigFailed, which has
@@ -816,8 +846,9 @@ class MainWindow(QMainWindow):
         try:
             import tifffile
             tifffile.imwrite(path, stack, photometric="minisblack")
+            logger.notice(f"[Save] Brillouin dark sequence saved ({n} frames): {path}")
         except Exception as e:
-            logger.error(f"[Brillouin] could not write the dark sequence: {e}")
+            logger.exception(f"[Save] Brillouin dark sequence FAILED ({path}): {type(e).__name__}: {e}")
             sw.label_brillouin_dark.setText("save failed")
             try:
                 self.ui.global_progress_widget.finish_task("Save failed")
@@ -1073,6 +1104,26 @@ class MainWindow(QMainWindow):
         if not complete:
             logger.notice(f"[Spectro] map stopped: {acquired} of {total} points acquired, saved as such")
 
+        # A streamed map holds no data arrays: it is already on disk, point by
+        # point, and only reported here.
+        streamed = isinstance(dataset, dict) and not (
+            "brillouin_images" in dataset or "raman_spectra" in dataset
+        )
+        if streamed:
+            path = dataset.get("saved_path")
+            error = dataset.get("save_error")
+            if error:
+                where = f" -- what was written is in {path}" if path else ""
+                self._on_spectro_status_changed(f"Spectro save failed (see the log): {error}{where}")
+            elif path:
+                self._on_spectro_status_changed(f"Spectro saved: {path}")
+                if self.save_manager._norm_fmt(getattr(self, "_spectro_save_format", "")) == "HDF5-BLS":
+                    self._start_spectro_hdf5_export(path)
+            else:
+                self._on_spectro_status_changed("Spectro save failed (see the log)")
+            return
+
+        # A map held in memory (started without a stream): saved now, whole.
         try:
             save_params = self.ui.spectro_panel_widget.get_save_parameters()
             folder = save_params.get("folder", "")
@@ -1099,7 +1150,8 @@ class MainWindow(QMainWindow):
             )
             self._on_spectro_status_changed(f"Spectro saved: {path}")
         except Exception as e:
-            self._on_spectro_status_changed(f"Spectro save failed: {e}")
+            # Logged, with its traceback, by the SaveManager.
+            self._on_spectro_status_changed(f"Spectro save failed (see the log): {e}")
 
     @Slot(str)
     def _on_spectro_acquisition_failed(self, message: str):
@@ -1117,7 +1169,67 @@ class MainWindow(QMainWindow):
 
         logger.error(f"[Spectro] {message}")
         self._on_spectro_status_changed("Error")
-    
+
+    def _start_spectro_hdf5_export(self, root_path: str):
+        """Make the .h5 of an HDF5-BLS map from its streamed Zarr, in the background.
+
+        A plain thread: it touches no widget and can run for minutes on a large
+        map (about 30 MB/s of data). The window stays usable, a new map can
+        start, and closing the window waits for it (closeEvent). Should it fail,
+        the Zarr beside it holds the whole map.
+        """
+        signals = _ExportSignals(self)
+        signals.progress.connect(self._on_spectro_export_progress)
+        signals.done.connect(self._on_spectro_export_done)
+        signals.failed.connect(self._on_spectro_export_failed)
+
+        def run():
+            last = 0.0
+
+            def progress(done, total):
+                nonlocal last
+                now = time.monotonic()
+                if done == total or now - last >= 0.5:
+                    last = now
+                    signals.progress.emit(int(done), int(total))
+
+            try:
+                path = self.save_manager.export_spectro_hdf5(root_path, progress=progress)
+            except Exception as e:
+                # Logged, with its traceback, by the SaveManager.
+                signals.failed.emit(f"{type(e).__name__}: {e}")
+            else:
+                signals.done.emit(path)
+
+        thread = threading.Thread(target=run, name="spectro-hdf5-export", daemon=True)
+        self._spectro_export_threads = [
+            t for t in getattr(self, "_spectro_export_threads", []) if t.is_alive()
+        ] + [thread]
+        self._spectro_export_signals = getattr(self, "_spectro_export_signals", []) + [signals]
+        self._on_spectro_status_changed("HDF5-BLS export started")
+        thread.start()
+
+    @Slot(int, int)
+    def _on_spectro_export_progress(self, done: int, total: int):
+        self._on_spectro_status_changed(f"HDF5-BLS export {100 * done // max(1, total)}%")
+
+    @Slot(str)
+    def _on_spectro_export_done(self, path: str):
+        self._on_spectro_status_changed(f"HDF5-BLS saved: {path}")
+
+    @Slot(str)
+    def _on_spectro_export_failed(self, message: str):
+        self._on_spectro_status_changed(
+            f"HDF5-BLS export failed (see the log): {message} -- the Zarr holds the map"
+        )
+
+    def _wait_for_spectro_exports(self):
+        """At exit: let an HDF5-BLS export finish rather than leave a truncated .h5."""
+        for thread in getattr(self, "_spectro_export_threads", []):
+            if thread.is_alive():
+                logger.notice("[Save] waiting for the HDF5-BLS export to finish before closing")
+                thread.join()
+
     def _connect_camera_controller_signals(self):
         self.camera_controller.frame_ready.connect(self._on_camera_frame_ready)
         self.camera_controller.status_changed.connect(self.ui.camera_widget.set_status)
@@ -1336,8 +1448,10 @@ class MainWindow(QMainWindow):
                 if not (path.lower().endswith(".tif") or path.lower().endswith(".tiff")):
                     path += ".tif"
                 tifffile.imwrite(path, img)
+            logger.notice(f"[Save] camera image saved: {path}")
             self.ui.camera_widget.set_status("Image saved")
         except Exception as e:
+            logger.exception(f"[Save] camera image FAILED ({path}): {type(e).__name__}: {e}")
             self.ui.camera_widget.set_status(f"Save failed: {e}")
 
     @Slot(bool)
@@ -1406,6 +1520,11 @@ class MainWindow(QMainWindow):
             # Stops the live views and any map, and waits for their threads:
             # an exposure in progress has to end before its thread can go.
             self.spectro_manager.shutdown()
+        except Exception as e:
+            logger.debug(f"[MainWindow] ignored exception: {e}")
+
+        try:
+            self._wait_for_spectro_exports()
         except Exception as e:
             logger.debug(f"[MainWindow] ignored exception: {e}")
 
@@ -1727,10 +1846,9 @@ class MainWindow(QMainWindow):
                 mosaic_params=mosaic_params,
             )
             self.ui.stitch_widget.set_status(f"Mosaic saved: {path}")
-            logger.info(f"[Stitch] Mosaic saved: {path}")
         except Exception as e:
+            # Logged, with its traceback, by the SaveManager.
             self.ui.stitch_widget.set_status(f"Save failed: {e}")
-            logger.error(f"[Stitch] Mosaic save failed: {e}")
 
     @Slot()
     def _on_stitch_run_started(self):
@@ -2410,7 +2528,7 @@ class MainWindow(QMainWindow):
         self._push_save_context()
 
         try:
-            path = self.save_manager.save_current_view(
+            self.save_manager.save_current_view(
                 folder=folder,
                 filename=filename,
                 fmt=file_format,
@@ -2418,9 +2536,8 @@ class MainWindow(QMainWindow):
                 images_by_channel=images,
                 scan_params=scan_params
             )
-            logger.info(f"[Save] Saved view to: {path}")
-        except Exception as e:
-            logger.error(f"[Save] ERROR: {e}")
+        except Exception:
+            pass        # logged, with its traceback, by the SaveManager
     
     # ---- Snapshot : l'image telle qu'affichée, prête à coller ----
 
@@ -2529,11 +2646,9 @@ class MainWindow(QMainWindow):
                     channel=channel,
                     scalebar_um=bar_um,
                 )
-            except Exception as e:
-                logger.error(f"[Snapshot] could not write the PNG for {channel}: {e}")
-                continue
+            except Exception:
+                continue    # logged, with its traceback, by the SaveManager
             written.append(path)
-            logger.info(f"[Snapshot] {channel} written to {path}")
 
         if written:
             self.statusBar().showMessage(
@@ -2921,7 +3036,10 @@ class MainWindow(QMainWindow):
         self._update_controls_enabled(False)
 
         if getattr(self, "_rec_saving_active", False):
-            self.save_manager.finish_rec_session()
+            try:
+                self.save_manager.finish_rec_session()
+            except Exception:
+                pass    # logged, with its traceback, by the SaveManager
             self._rec_saving_active = False
 
         # Don't return to pre-scan XY position when stitching is managing the stage.
